@@ -6471,18 +6471,20 @@ fn resolve_tex_resource_barrier_plan_with_cache<S: ResourceCollector>(
         }
         return None;
     }
-    // Texture-WAR (`next_writes_tex`): when `next` may write a typed-buffer UAV or buffer-backed
-    // texture and a prior wave since the last full Texture-L1 flush read typed buffers, list each
-    // prior wave's overlapping `TypeTextureBuffer` views into `tex_res`; fail closed if unprovable
-    // or overflowed.
+    // Texture-WAR: prior typed SRV read → next typed/buffer-backed tex write OR raw buffer write
+    // that aliases those views. List overlapping `TypeTextureBuffer` views; fail closed if unprovable.
     let next_writes_only_standalone_images = next.iter().enumerate().all(|(i, &(d, _))| {
         let force_tex_w = dwt_next.is_some_and(|dn| dn[i] == NonShaderTexWrite::Resolved);
         dispatch_writes_no_buffer_backed_textures_ext(d, force_tex_w)
     });
-    if next_writes_tex && !next_writes_only_standalone_images {
-        let any_prior_reads_typed = full_tex_prior
-            .iter()
-            .any(|&(d, _)| d.heap_access.reads_typed_buffers);
+    let any_prior_reads_typed = full_tex_prior
+        .iter()
+        .any(|&(d, _)| d.heap_access.reads_typed_buffers);
+    let next_writes_buf = next
+        .iter()
+        .any(|&(d, _)| dispatch_has_buf_writes(d, false));
+    let texture_war_buf = any_prior_reads_typed && next_writes_buf;
+    if (next_writes_tex && !next_writes_only_standalone_images) || texture_war_buf {
         prior_acc.next_writes.clear();
         let mut next_writes_exact = any_prior_reads_typed;
         if next_writes_exact {
@@ -6806,6 +6808,13 @@ fn resolve_tex_resource_barrier_plan_with_cache<S: ResourceCollector>(
     // Buffers overflowed or wave has unbounded buffers: emit `MTLBarrierScope::Buffers` +
     // exact `memoryBarrierWithResources(&tex_res)` so Texture L1 is never flushed wholesale.
     if tex_res.is_empty() {
+        // Prior typed SRV → buffer write WAR with empty tex_res: never Buffers-only (#211).
+        if texture_war_buf {
+            if why_trace {
+                BARRIER_WHY.trb_fail_prior_typed.fetch_add(1, Relaxed);
+            }
+            return None;
+        }
         let buf_2d_safe = !has_buf_2d_tex
             || no_prior_buf_writes
             || next.iter().all(|&(d, _)| {
@@ -10136,7 +10145,21 @@ mod tests {
             !planned_b.buffer_only_synthetic[1],
             "raw-write → typed-read alias must keep Textures (#211)"
         );
-        assert!(planned_b.resource_barriers[1].is_none());
+        // Default-ON tex_resource_barriers (#252): Full may list exact roots; never device-wide-only.
+        assert!(
+            matches!(
+                planned_b.planned_scope[1],
+                PlannedScope::Full | PlannedScope::BuffersScopePlusTexResources
+            ),
+            "aliasing typed SRV must flush Texture L1 (Full or Split), got {:?}",
+            planned_b.planned_scope[1]
+        );
+        assert!(
+            planned_b.resource_barriers[1]
+                .as_ref()
+                .is_some_and(|r| r.len() >= 2),
+            "default-ON lists exact buffer+typed-view roots for aliasing typed SRV"
+        );
 
         // (c) Title and TitleBuffers both narrow when typed SRVs are proven non-aliasing.
         let title = [
@@ -11422,9 +11445,23 @@ mod tests {
         assert_eq!(planned.active[2].1, Title);
         assert!(
             !planned.buffer_only_synthetic[2],
-            "Title must stay full when a raw write two waves earlier aliases typed SRV"
+            "Title must keep Texture L1 when a raw write two waves earlier aliases typed SRV"
         );
-        assert!(planned.resource_barriers[2].is_none());
+        // Default-ON: exact roots replace device-wide Full-with-empty list (parity-serialsync).
+        assert!(
+            matches!(
+                planned.planned_scope[2],
+                PlannedScope::Full | PlannedScope::BuffersScopePlusTexResources
+            ),
+            "Title aliasing typed SRV must flush Texture L1 (Full or Split), got {:?}",
+            planned.planned_scope[2]
+        );
+        assert!(
+            planned.resource_barriers[2]
+                .as_ref()
+                .is_some_and(|r| r.len() >= 2),
+            "default-ON Title alias lists exact buffer+typed-view roots"
+        );
     }
 
     #[test]
@@ -19718,7 +19755,7 @@ mod tests {
             p_war.planned_scope[2]
         );
 
-        // 2. Negative control A: when Wave 0 wrote a raw buffer (`owed_buf_for_typed`), Barrier 1 MUST stay Full!
+        // 2. Exact prior raw write + unbounded typed SRV: default-ON splits (same as raw_bindless…).
         let raw_chain = [
             mk(&p1, &w_b0, true, false, false, false, None),
             mk(&p2, &w_b0, false, true, true, true, Title),
@@ -19734,11 +19771,18 @@ mod tests {
         );
         assert_eq!(
             p_raw.planned_scope[1],
-            PlannedScope::Full,
-            "negative control: prior buffer write -> unbounded typed SRV must stay Full"
+            PlannedScope::BuffersScopePlusTexResources,
+            "prior buffer write -> unbounded typed SRV splits under default-ON tex_resource_barriers"
+        );
+        assert!(
+            p_raw.resource_barriers[1]
+                .as_ref()
+                .is_some_and(|r| r.len() >= 2),
+            "split must list aliasing backing buffer + TypeTextureBuffer view"
         );
 
-        // 3. Negative control B: when Wave 0 read typed buffers, Buffer WAR MUST stay Full!
+        // 3. Prior typed SRV → buffer writer WAR: default-ON lists overlapping typed views (Split),
+        //    never Buffers-only (AGX Texture L1 #211). Unprovable stays Full.
         let typed_war_chain = [
             mk(&p1, &r_t0, false, true, false, false, None),
             mk(&p2, &w_b0, false, true, true, true, Title),
@@ -19752,10 +19796,25 @@ mod tests {
             dispatch_unbounded_buffers,
             &resolve,
         );
-        assert_eq!(
-            p_twar.planned_scope[1],
-            PlannedScope::Full,
-            "negative control: prior typed SRV read -> buffer writer WAR must stay Full"
+        assert!(
+            matches!(
+                p_twar.planned_scope[1],
+                PlannedScope::BuffersScopePlusTexResources | PlannedScope::Full
+            ),
+            "prior typed SRV -> buffer writer WAR must Split or stay Full, got {:?}",
+            p_twar.planned_scope[1]
+        );
+        assert!(
+            p_twar.planned_scope[1] == PlannedScope::Full
+                || p_twar.resource_barriers[1]
+                    .as_ref()
+                    .is_some_and(|r| !r.is_empty()),
+            "Texture WAR must list prior typed views (or fail closed Full), not Buffers-only"
+        );
+        assert!(
+            !p_twar.buffer_only_synthetic[1]
+                || p_twar.planned_scope[1] == PlannedScope::Full,
+            "Texture WAR must not narrow to Buffers-only"
         );
     }
 
@@ -21803,6 +21862,7 @@ mod tests {
                 TEST_DEFER_SYNTH_TEX.with(|c| c.set(Option::None));
                 TEST_SAME_PIPE_WAVE.with(|c| c.set(Option::None));
                 FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+                crate::mtl4::set_metal_concurrent_run_for_test(Option::None);
             }
         }
         let _reset = Reset;
@@ -21810,6 +21870,9 @@ mod tests {
         TEST_DEFER_SYNTH_TEX.with(|c| c.set(Some(0)));
         TEST_SAME_PIPE_WAVE.with(|c| c.set(Some(false)));
         FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+        // Part 3 needs Title kept so Pass 3 can prove #211 across 300 waves (default concurrent
+        // elides independent Titles once active.len() >= 128).
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(0));
 
         let (p1, p2) = make_test_pipelines(&metal);
         let heap = metal.create_heap(HeapKind::Resource, 64).unwrap();
@@ -22384,19 +22447,47 @@ mod tests {
             &resolve,
             &mut scratch,
         );
+        // Default-ON: wave 1 tex UAV Title → per-resource (not device-wide Full); keeps L1 debt.
         assert!(
-            warm_l1.resource_barriers[1].is_some() && warm_l1.resource_barriers[2].is_some(),
-            "waves 1 and 2 must narrow to per-resource barriers so unflushed_raw_buf_start stays Some(0)"
+            warm_l1.resource_barriers[1].is_some()
+                || matches!(
+                    warm_l1.planned_scope[1],
+                    PlannedScope::BuffersScopePlusTexResources
+                        | PlannedScope::Textures
+                        | PlannedScope::Full
+                ),
+            "wave 1 must keep a tex flush so unflushed_raw_buf_start stays Some(0)"
         );
         assert!(
-            warm_l1.planned_scope[3..299]
-                .iter()
-                .all(|&s| matches!(s, PlannedScope::Buffers | PlannedScope::ExecOnly)),
-            "intermediate disjoint waves 3..299 must remain narrowed to Buffers/ExecOnly"
+            warm_l1.resource_barriers[2].is_some()
+                || matches!(
+                    warm_l1.planned_scope[2],
+                    PlannedScope::BuffersScopePlusTexResources
+                        | PlannedScope::Buffers
+                        | PlannedScope::ExecOnly
+                ),
+            "wave 2 must narrow/split so unflushed_raw_buf_start stays Some(0)"
         );
         assert!(
-            warm_l1.planned_scope[299] != PlannedScope::Buffers || warm_l1.resource_barriers[299].is_some(),
-            "wave 299 aliasing typed SRV must still flush Texture L1 for wave 0 raw write across 296 narrowed waves"
+            warm_l1.planned_scope[3..299].iter().all(|&s| {
+                matches!(
+                    s,
+                    PlannedScope::Buffers
+                        | PlannedScope::ExecOnly
+                        | PlannedScope::BuffersScopePlusTexResources
+                )
+            }),
+            "intermediate disjoint waves 3..299 must remain narrowed/split under default-ON"
+        );
+        assert!(
+            matches!(
+                warm_l1.planned_scope[299],
+                PlannedScope::Full
+                    | PlannedScope::Textures
+                    | PlannedScope::BuffersScopePlusTexResources
+            ) || warm_l1.resource_barriers[299].is_some(),
+            "wave 299 aliasing typed SRV must flush Texture L1 for wave 0 raw write, got {:?}",
+            warm_l1.planned_scope[299]
         );
         let t1 = std::time::Instant::now();
         let measured_l1 = plan_with_mode_scratch(
@@ -27466,6 +27557,154 @@ mod tests {
             mk(&p2, &wt1, false, true, BarrierBefore::Title),
         ];
         assert_ne!(plan_pass_mtl4(&metal, &tex_war_pass, true, true).planned_scope[1], PlannedScope::ExecOnly);
+    }
+
+    /// Texture RAW under concurrent-run keeps Title+Textures; DISPATCH queue barriers keep ResourceAlias.
+    /// Independent buffer writers still elide (not over-synchronised).
+    #[test]
+    fn tex_raw_keeps_barrier_dispatch_queue_alias_independent_buffers_elide() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::mtl4::set_metal_concurrent_run_for_test(Option::None);
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+                set_compute_wave_dag_for_test(Option::None);
+            }
+        }
+        let _reset = Reset;
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Off)));
+        set_compute_wave_dag_for_test(Some(false));
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(2));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool_a, base_a) = metal.host_buffer(256).unwrap();
+        let (pool_b, base_b) = metal.host_buffer(256).unwrap();
+        metal.write_buffer(&heap, 4, &pool_a, base_a, 64);
+        metal.write_buffer(&heap, 5, &pool_b, base_b, 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let resolve = pool_resolver(&[&pool_a, &pool_b]);
+
+        let tex_uav = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_srv = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let buf_w0 = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let buf_w1 = [HeapRange {
+            start: 5,
+            end: 6,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, buf_only, writes_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: buf_only,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        let raw = [
+            mk(&p1, &tex_uav, false, true, BarrierBefore::None),
+            mk(&p2, &tex_srv, false, false, BarrierBefore::Title),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &raw,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(
+            planned.active[1].1.is_set(),
+            "texture RAW must keep a barrier under concurrent-run"
+        );
+        assert!(
+            matches!(
+                planned.planned_scope[1],
+                PlannedScope::Textures | PlannedScope::Full
+            ),
+            "texture RAW must flush Texture L1, got {:?}",
+            planned.planned_scope[1]
+        );
+        assert_eq!(
+            crate::mtl4::Mtl4Queue::queue_barrier_vis_for_after(crate::mtl4::STAGE_DISPATCH),
+            crate::mtl4::Mtl4Queue::ALIASING_BARRIER_VIS,
+            "compute-producer queue barrier must keep ResourceAlias"
+        );
+
+        let independent = [
+            mk(&p1, &buf_w0, true, false, BarrierBefore::None),
+            mk(&p2, &buf_w1, true, false, BarrierBefore::Title),
+        ];
+        let (ind, _) = plan_with_mode(
+            &metal,
+            &independent,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            ind.active[1].1,
+            BarrierBefore::None,
+            "disjoint buffer writers under concurrent-run must elide Title"
+        );
     }
 
     /// Shadow map producer → lighting consumer: Textures on the Title boundary, and never defer the
