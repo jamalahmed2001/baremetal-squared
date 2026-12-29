@@ -796,6 +796,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     covered: RefCell<CacheSet<usize>>,
     /// Evicted textures an entry's record named since the last [`Self::take_wanted`].
     wanted: RefCell<Vec<usize>>,
+    /// Shown heap textures a sample-ready check queued for the pre-commit upload round.
+    sample_uploads: RefCell<Vec<usize>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
     unordered: RefCell<CacheSet<usize>>,
@@ -2430,6 +2432,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             texture_give_ups: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
+            sample_uploads: Default::default(),
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
@@ -5368,6 +5371,99 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The evicted textures entries named since the last call (`Title` makes them again).
     pub(crate) fn take_wanted(&self) -> Vec<usize> {
         std::mem::take(&mut self.wanted.borrow_mut())
+    }
+
+    /// Queue texture `key` for the sample-ready upload round flushed before commit.
+    pub(crate) fn queue_sample_upload(&self, key: usize) {
+        let mut q = self.sample_uploads.borrow_mut();
+        if !q.contains(&key) {
+            q.push(key);
+        }
+    }
+
+    /// Keys [`Self::queue_sample_upload`] collected since the last take.
+    pub(crate) fn take_sample_uploads(&self) -> Vec<usize> {
+        std::mem::take(&mut self.sample_uploads.borrow_mut())
+    }
+
+    /// Consult [`NativeHeap::sample_entry_ready`] and force a mirror or queue an upload.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn ensure_sample_entry_ready(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        live_pool_gen: u64,
+        stage: &'static str,
+    ) {
+        if !super::textures::sample_ready::on() {
+            return;
+        }
+        match heap.sample_entry_ready(index, live_pool_gen) {
+            Ok(()) => {}
+            Err(super::textures::SampleContentStage::Alias) => {
+                self.mirror_index(heap, index);
+                super::textures::sample_ready::note_forced_mirror(index, live_pool_gen, stage);
+            }
+            Err(super::textures::SampleContentStage::Upload) => {
+                if let Some(key) = heap.shows_at(index) {
+                    self.queue_sample_upload(key);
+                }
+                self.mirror_index(heap, index);
+                super::textures::sample_ready::note_upload_attached(index, live_pool_gen, stage);
+            }
+            Err(super::textures::SampleContentStage::Dependency) => {}
+        }
+    }
+
+    /// Sample-ready check for pending / shown-unmirrored entries in `at..end`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn ensure_sample_ready_span(
+        &self,
+        heap: &NativeHeap<B>,
+        at: usize,
+        end: usize,
+        live_pool_gen: u64,
+        stage: &'static str,
+    ) {
+        if !super::textures::sample_ready::on() {
+            return;
+        }
+        let mut indices = Vec::new();
+        heap.pending_mirror
+            .borrow()
+            .for_each_in(at..end, |i, _| indices.push(i));
+        for (i, _) in heap.shown_entries() {
+            if i >= at && i < end && heap.mirrored.borrow().get(&i).is_none() {
+                indices.push(i);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        for index in indices {
+            self.ensure_sample_entry_ready(heap, index, live_pool_gen, stage);
+        }
+    }
+
+    /// Upload textures queued by sample-ready checks into a round the commit waits on.
+    #[cfg(target_os = "macos")]
+    fn flush_sample_uploads(&self) {
+        let keys = self.take_sample_uploads();
+        if keys.is_empty() {
+            return;
+        }
+        let round = baremetal_metal::gfx::upload_rounds::start();
+        for key in keys {
+            let Some(info) = texture_info_of(key) else {
+                continue;
+            };
+            let resources = self.resources.borrow();
+            let Some(Res::Texture(tex)) = resources.get(&key) else {
+                continue;
+            };
+            let tiled = super::textures::read_memory(info.memory, info.size.min(1 << 26));
+            let _ = super::textures::upload(&self.backend, tex, &info, &tiled);
+        }
+        baremetal_metal::gfx::upload_rounds::done(round);
     }
 
     /// Whether an entry ever showed texture `key` for unordered access.
@@ -9036,6 +9132,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let table = (h.start, Rc::as_ptr(h).cast(), *at, end);
             let start_spans_replaced = self.spans_replaced.get();
             let live = !matches!(h.records.get(), super::list::Records::Released);
+            // Before clean/quick skips: force not-ready sampled binds in this table span.
+            #[cfg(target_os = "macos")]
+            self.ensure_sample_ready_span(h, *at, end, pool_gen, "table");
             let mru_hit = batch.as_ref().is_some_and(|b| b.is_mru_clean(table, dependencies));
             if live && (mru_hit || self.clean_tables.is_clean(table, dependencies)) {
                 if !mru_hit && let Some(b) = batch.as_mut() {
@@ -14754,6 +14853,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.passes.set(self.passes.get() + passes.len() as u64);
         #[cfg(target_os = "macos")]
         drop(build);
+        // Sample-ready uploads queued during remirror: attach before commit waits on the round.
+        #[cfg(target_os = "macos")]
+        self.flush_sample_uploads();
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());
@@ -21514,6 +21616,102 @@ mod tests {
         crate::descriptor::forget(tex_key);
         crate::descriptor::forget(own_key);
         let _ = (slots, own_backing);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sample_entry_ready_forces_pending_mirror_via_remirror() {
+        use crate::native::textures::{SampleContentStage, sample_ready};
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let slots = [[0u32; 8]; 4];
+        let start = slots.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let live = h.memory.generation();
+        heap.pending_mirror
+            .borrow_mut()
+            .insert(0, ([0u8; 12], live, 0));
+        assert_eq!(
+            heap.sample_entry_ready(0, live),
+            Err(SampleContentStage::Alias)
+        );
+        let before = sample_ready::forced_mirror();
+        let _scope = h.clean_tables.begin(true);
+        let binding = Binding {
+            table_entries: vec![(0, 4)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+        assert!(
+            sample_ready::forced_mirror() > before,
+            "remirror must consult sample_entry_ready and force a pending mirror"
+        );
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sample_entry_ready_attaches_upload_when_shown_unmirrored() {
+        use crate::native::textures::sample_ready;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let slots = [[0u32; 8]; 4];
+        let start = slots.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        heap.shows(0, Some(0xABCD));
+        assert!(heap.mirrored.borrow().get(&0).is_none());
+        let before = sample_ready::upload_attached();
+        let _scope = h.clean_tables.begin(true);
+        let binding = Binding {
+            table_entries: vec![(0, 4)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+        assert!(
+            sample_ready::upload_attached() > before,
+            "remirror must attach upload for shown-unmirrored sample"
+        );
+        assert!(
+            h.take_sample_uploads().contains(&0xABCD),
+            "shown key must be queued for the pre-commit upload round"
+        );
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sample_entry_ready_switch_off_is_noop() {
+        use crate::native::textures::sample_ready;
+
+        sample_ready::reset_counts();
+        let _off = sample_ready::force(false);
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let slots = [[0u32; 8]; 4];
+        let start = slots.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let live = h.memory.generation();
+        heap.pending_mirror
+            .borrow_mut()
+            .insert(0, ([0u8; 12], live, 0));
+        heap.shows(1, Some(99));
+        let _scope = h.clean_tables.begin(true);
+        let binding = Binding {
+            table_entries: vec![(0, 4)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+        assert_eq!(sample_ready::forced_mirror(), 0);
+        assert_eq!(sample_ready::upload_attached(), 0);
+        assert!(h.take_sample_uploads().is_empty());
+        assert!(
+            heap.pending_mirror.borrow().contains_key(&0),
+            "switch off must not force pending mirrors"
+        );
+        let _ = slots;
     }
 }
 

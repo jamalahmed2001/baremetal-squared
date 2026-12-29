@@ -60,6 +60,95 @@ pub enum SampleContentStage {
     Dependency,
 }
 
+/// `BAREMETAL_SAMPLE_READY` (on unless `0`): before a draw samples a heap entry, force a pending
+/// mirror or attach the shown texture's upload so the sample does not read empty/magenta bytes.
+pub(super) mod sample_ready {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static FORCED_MIRROR: AtomicU64 = AtomicU64::new(0);
+    static UPLOAD_ATTACHED: AtomicU64 = AtomicU64::new(0);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    static FIRST: std::sync::Mutex<Option<(usize, u64, &'static str)>> =
+        std::sync::Mutex::new(None);
+
+    #[cfg(test)]
+    thread_local! {
+        static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Whether the readiness check runs (default on).
+    pub fn on() -> bool {
+        #[cfg(test)]
+        if let Some(v) = FORCED.with(|f| f.get()) {
+            return v;
+        }
+        static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENV.get_or_init(|| baremetal_core::env_flag("BAREMETAL_SAMPLE_READY", true))
+    }
+
+    #[cfg(test)]
+    pub fn force(on: bool) -> ForceGuard {
+        ForceGuard(FORCED.with(|f| f.replace(Some(on))))
+    }
+
+    #[cfg(test)]
+    pub struct ForceGuard(Option<bool>);
+
+    #[cfg(test)]
+    impl Drop for ForceGuard {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.set(self.0));
+        }
+    }
+
+    pub fn forced_mirror() -> u64 {
+        FORCED_MIRROR.load(Ordering::Relaxed)
+    }
+
+    pub fn upload_attached() -> u64 {
+        UPLOAD_ATTACHED.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn reset_counts() {
+        FORCED_MIRROR.store(0, Ordering::Relaxed);
+        UPLOAD_ATTACHED.store(0, Ordering::Relaxed);
+        LOGGED.store(false, Ordering::Relaxed);
+        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Record a forced remirror for a not-ready sample.
+    pub fn note_forced_mirror(index: usize, generation: u64, stage: &'static str) {
+        FORCED_MIRROR.fetch_add(1, Ordering::Relaxed);
+        note_first(index, generation, stage);
+    }
+
+    /// Record an upload attached for a shown-but-unmirrored sample.
+    pub fn note_upload_attached(index: usize, generation: u64, stage: &'static str) {
+        UPLOAD_ATTACHED.fetch_add(1, Ordering::Relaxed);
+        note_first(index, generation, stage);
+    }
+
+    fn note_first(index: usize, generation: u64, stage: &'static str) {
+        {
+            let mut g = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some((index, generation, stage));
+            }
+        }
+        if LOGGED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let first = FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        tracing::info!(
+            forced_mirror = FORCED_MIRROR.load(Ordering::Relaxed),
+            upload_attached = UPLOAD_ATTACHED.load(Ordering::Relaxed),
+            first = ?first,
+            "sample-entry-ready: not-ready samples forced before draw"
+        );
+    }
+}
+
 /// Per-draw readiness of one sampled mip at a given alias generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampleMipContent {
@@ -3487,6 +3576,32 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             live_alias_gen,
             dependency,
         )
+    }
+
+    /// Act on [`super::list::NativeHeap::sample_entry_ready`] for a sampling bind: force a pending
+    /// mirror or queue the shown texture for the upload round the commit already waits.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn ensure_sample_entry_ready(
+        &mut self,
+        heap: &super::list::NativeHeap<B>,
+        index: usize,
+        stage: &'static str,
+    ) {
+        if !sample_ready::on() {
+            return;
+        }
+        let live = self.host.memory.generation();
+        if matches!(
+            heap.sample_entry_ready(index, live),
+            Err(SampleContentStage::Upload)
+        ) && let Some(key) = heap.shows_at(index)
+        {
+            let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
+            // sync_dirty waits on upload_rounds; queue so this submission attaches the round.
+            self.unloaded.insert(owner);
+        }
+        self.host
+            .ensure_sample_entry_ready(heap, index, live, stage);
     }
 
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
@@ -8120,30 +8235,69 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     where
         B: 'a,
     {
-        if !self.names_wanted() {
-            return FastSet::default();
-        }
-        let named = self.scan_names(lists);
-        self.realize_names(&named);
-        self.pin_names(&named);
-        named
-    }
-
-    fn scan_names<'a>(&self, lists: impl Iterator<Item = &'a NativeList<B>>) -> FastSet<usize>
-    where
-        B: 'a,
-    {
         // shortcut: a record changed after this read (before held work is encoded) still gets the
         // cleared entry and `take_wanted`; reading again at encoding needs the title's state there.
         let since = std::time::Instant::now();
         let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
         let mut all: Vec<&NativeList<B>> = lists.collect();
         all.extend(held.iter().map(|l| &**l));
+        // Before sync_dirty: force not-ready sampled binds so Upload can join this round.
+        #[cfg(target_os = "macos")]
+        self.ensure_sample_ready_lists(&all);
+        if !self.names_wanted() {
+            return FastSet::default();
+        }
         let named = self.host.resources_named(all.into_iter());
         if lock_traced() {
             SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        self.realize_names(&named);
+        self.pin_names(&named);
         named
+    }
+
+    /// Consult [`NativeHeap::sample_entry_ready`] for pending / shown-unmirrored slots in bound tables.
+    #[cfg(target_os = "macos")]
+    fn ensure_sample_ready_lists(&mut self, lists: &[&NativeList<B>]) {
+        if !sample_ready::on() {
+            return;
+        }
+        for list in lists {
+            for cmd in &list.cmds {
+                let (root, binding, stage) = match cmd {
+                    super::list::Cmd::Draw { root, binding, .. } => {
+                        (root.as_slice(), binding.as_deref(), "draw")
+                    }
+                    super::list::Cmd::Dispatch { root, pso, .. } => {
+                        (root.as_slice(), pso.binding.as_ref(), "dispatch")
+                    }
+                    _ => continue,
+                };
+                for (slot, r) in root.iter().enumerate() {
+                    let Some(super::list::Root::Table(heap, at)) = r else {
+                        continue;
+                    };
+                    if heap.kind != baremetal_backend::resources::HeapKind::Resource {
+                        continue;
+                    }
+                    let end = NativeHost::<B>::table_span(heap, slot, *at, binding).end;
+                    let mut indices = Vec::new();
+                    heap.pending_mirror
+                        .borrow()
+                        .for_each_in(*at..end, |i, _| indices.push(i));
+                    for (i, _) in heap.shown_entries() {
+                        if i >= *at && i < end && heap.mirrored.borrow().get(&i).is_none() {
+                            indices.push(i);
+                        }
+                    }
+                    indices.sort_unstable();
+                    indices.dedup();
+                    for index in indices {
+                        self.ensure_sample_entry_ready(heap, index, stage);
+                    }
+                }
+            }
+        }
     }
 
     fn realize_names(&mut self, named: &FastSet<usize>) {
@@ -8617,6 +8771,31 @@ mod sample_mip_content_tests {
             },
         );
         assert!(after.ready, "consumer after producer fence may sample");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sample_entry_ready_queues_unloaded_on_upload_stage() {
+        use baremetal_backend::resources::HeapKind;
+        use super::sample_ready;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(7));
+        assert!(heap.mirrored.borrow().get(&0).is_none());
+        t.ensure_sample_entry_ready(&heap, 0, "pixel");
+        assert!(
+            t.unloaded.contains(&7),
+            "Upload stage must queue the shown texture for the commit upload round"
+        );
+        assert!(sample_ready::upload_attached() >= 1);
+        let _ = slots;
     }
 
     #[test]
