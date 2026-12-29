@@ -74,6 +74,7 @@ pub(super) mod sample_ready {
     static MIP_FORCED_MIRROR: AtomicU64 = AtomicU64::new(0);
     static MIP_UPLOAD_ATTACHED: AtomicU64 = AtomicU64::new(0);
     static MIP_DEPENDENCY: AtomicU64 = AtomicU64::new(0);
+    static MIP_NON_BASE: AtomicU64 = AtomicU64::new(0);
     static MIP_LOGGED: AtomicBool = AtomicBool::new(false);
     /// First not-ready mip sample: (texture key, mip, draw stage, verdict).
     static MIP_FIRST: std::sync::Mutex<Option<(usize, u32, &'static str, &'static str)>> =
@@ -125,6 +126,10 @@ pub(super) mod sample_ready {
         MIP_UPLOAD_ATTACHED.load(Ordering::Relaxed)
     }
 
+    pub fn mip_non_base() -> u64 {
+        MIP_NON_BASE.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub fn reset_counts() {
         FORCED_MIRROR.store(0, Ordering::Relaxed);
@@ -134,6 +139,7 @@ pub(super) mod sample_ready {
         MIP_FORCED_MIRROR.store(0, Ordering::Relaxed);
         MIP_UPLOAD_ATTACHED.store(0, Ordering::Relaxed);
         MIP_DEPENDENCY.store(0, Ordering::Relaxed);
+        MIP_NON_BASE.store(0, Ordering::Relaxed);
         MIP_LOGGED.store(false, Ordering::Relaxed);
         *MIP_FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -169,6 +175,9 @@ pub(super) mod sample_ready {
             }
             _ => {}
         }
+        if mip != 0 {
+            MIP_NON_BASE.fetch_add(1, Ordering::Relaxed);
+        }
         {
             let mut g = MIP_FIRST.lock().unwrap_or_else(|e| e.into_inner());
             if g.is_none() {
@@ -183,6 +192,7 @@ pub(super) mod sample_ready {
             forced_mirror = MIP_FORCED_MIRROR.load(Ordering::Relaxed),
             upload_attached = MIP_UPLOAD_ATTACHED.load(Ordering::Relaxed),
             dependency = MIP_DEPENDENCY.load(Ordering::Relaxed),
+            non_base = MIP_NON_BASE.load(Ordering::Relaxed),
             first = ?first,
             "sample-mip-content: not-ready mips forced before draw"
         );
@@ -268,6 +278,186 @@ pub fn sample_mip_content(
         ready: true,
         incomplete: None,
     }
+}
+
+/// `BAREMETAL_TEXTURE_TRIMMED_LOD` (on unless `0`): remap a view/sampler MinLOD into host mip
+/// space after leading title levels were dropped or trimmed. `0` keeps today's unadjusted clamp.
+pub(super) mod trimmed_lod {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static ADJUSTED: AtomicU64 = AtomicU64::new(0);
+    static UNCOMPUTABLE: AtomicU64 = AtomicU64::new(0);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    static FIRST: std::sync::Mutex<Option<(u32, usize, f32, f32)>> =
+        std::sync::Mutex::new(None);
+
+    #[cfg(test)]
+    thread_local! {
+        static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub fn on() -> bool {
+        #[cfg(test)]
+        if let Some(v) = FORCED.with(|f| f.get()) {
+            return v;
+        }
+        baremetal_core::switch_on!(baremetal_core::switches::TEXTURE_TRIMMED_LOD)
+    }
+
+    #[cfg(test)]
+    pub fn force(on: bool) -> ForceGuard {
+        ForceGuard(FORCED.with(|f| f.replace(Some(on))))
+    }
+
+    #[cfg(test)]
+    pub struct ForceGuard(Option<bool>);
+
+    #[cfg(test)]
+    impl Drop for ForceGuard {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.set(self.0));
+        }
+    }
+
+    pub fn adjusted() -> u64 {
+        ADJUSTED.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn uncomputable() -> u64 {
+        UNCOMPUTABLE.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn reset_counts() {
+        ADJUSTED.store(0, Ordering::Relaxed);
+        UNCOMPUTABLE.store(0, Ordering::Relaxed);
+        LOGGED.store(false, Ordering::Relaxed);
+        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn note_adjusted(first: u32, dropped: usize, before: f32, after: f32) {
+        ADJUSTED.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut g = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some((first, dropped, before, after));
+            }
+        }
+        if LOGGED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let first = FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        tracing::info!(
+            adjusted = ADJUSTED.load(Ordering::Relaxed),
+            uncomputable = UNCOMPUTABLE.load(Ordering::Relaxed),
+            first = ?first,
+            "trimmed-lod: honest MinLOD adjustments after drop/trim"
+        );
+    }
+
+    pub fn note_uncomputable() {
+        UNCOMPUTABLE.fetch_add(1, Ordering::Relaxed);
+        if LOGGED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::info!(
+            adjusted = ADJUSTED.load(Ordering::Relaxed),
+            uncomputable = UNCOMPUTABLE.load(Ordering::Relaxed),
+            "trimmed-lod: honest MinLOD uncomputable; kept today's clamp"
+        );
+    }
+}
+
+/// `BAREMETAL_SAMPLE_MIP_LOD` (on unless `0`): readiness checks the draw's sampled title mip
+/// (from sampler / view MinLOD and host drop/trim). `0` keeps today's mip-0-only check.
+pub(super) mod sample_mip_lod {
+    #[cfg(test)]
+    thread_local! {
+        static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub fn on() -> bool {
+        #[cfg(test)]
+        if let Some(v) = FORCED.with(|f| f.get()) {
+            return v;
+        }
+        static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENV.get_or_init(|| baremetal_core::env_flag("BAREMETAL_SAMPLE_MIP_LOD", true))
+    }
+
+    #[cfg(test)]
+    pub fn force(on: bool) -> ForceGuard {
+        ForceGuard(FORCED.with(|f| f.replace(Some(on))))
+    }
+
+    #[cfg(test)]
+    pub struct ForceGuard(Option<bool>);
+
+    #[cfg(test)]
+    impl Drop for ForceGuard {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.set(self.0));
+        }
+    }
+}
+
+/// Remap a view's ResourceMinLODClamp (already relative to `first`) into host mip space when the
+/// host texture omitted `dropped` leading title mips. Kill switch off or a non-finite clamp keeps
+/// today's value (fail closed).
+pub fn honest_host_min_lod(min_lod: f32, first: u32, dropped: usize) -> f32 {
+    if !trimmed_lod::on() {
+        return min_lod;
+    }
+    if !min_lod.is_finite() || min_lod < 0.0 {
+        trimmed_lod::note_uncomputable();
+        return min_lod;
+    }
+    // Shift past levels the host never made so the clamp still names the same title mip.
+    let shift = dropped.saturating_sub(first as usize);
+    let adjusted = (min_lod - shift as f32).max(0.0);
+    if adjusted != min_lod {
+        trimmed_lod::note_adjusted(first, dropped, min_lod, adjusted);
+    }
+    adjusted
+}
+
+/// Remap a sampler's MinLOD (title mip units) when the bound host texture omitted `dropped`
+/// leading levels. `None` = keep today's clamp (switch off or not computable).
+pub fn honest_sampler_min_lod(min_lod: f32, dropped: usize) -> Option<f32> {
+    if !trimmed_lod::on() || dropped == 0 {
+        return None;
+    }
+    if !min_lod.is_finite() || min_lod < 0.0 {
+        trimmed_lod::note_uncomputable();
+        return None;
+    }
+    let adjusted = (min_lod - dropped as f32).max(0.0);
+    if adjusted != min_lod {
+        trimmed_lod::note_adjusted(0, dropped, min_lod, adjusted);
+    }
+    Some(adjusted)
+}
+
+/// Finest title mip a draw can sample: SRV first mip + view/sampler MinLOD floors, raised to the
+/// first level the host actually kept after drop/trim.
+pub fn sampled_title_mip(
+    view_first: u32,
+    view_min_lod: f32,
+    sampler_min_lod: f32,
+    host_dropped: usize,
+) -> u32 {
+    let floor = |lod: f32| {
+        if lod.is_finite() && lod > 0.0 {
+            lod.floor() as u32
+        } else {
+            0
+        }
+    };
+    let from_state = view_first
+        .saturating_add(floor(view_min_lod))
+        .max(floor(sampler_min_lod));
+    from_state.max(host_dropped as u32)
 }
 
 #[cfg(target_os = "macos")]
@@ -3667,8 +3857,46 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    /// Heap + sampled-mip readiness for a shown entry (uploaded_mips and alias gen included).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sample_entry_content_ready_at(
+        &self,
+        heap: &super::list::NativeHeap<B>,
+        index: usize,
+        live: u64,
+        view_first: u32,
+        view_min_lod: f32,
+        sampler_min_lod: f32,
+    ) -> Result<(), SampleContentStage> {
+        let Some(key) = heap.shows_at(index) else {
+            return heap.sample_entry_ready(index, live);
+        };
+        let mip = self.sampled_mip_for_key(key, view_first, view_min_lod, sampler_min_lod);
+        let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
+        let uploaded = self.textures.get(&owner).map(|t| t.uploaded_mips).unwrap_or(0);
+        heap.sample_entry_content_ready(index, live, uploaded, self.pool_alias_gen, mip)
+    }
+
+    /// Title mip a shown sampling bind will actually hit: sampler/view MinLOD floor, raised to the
+    /// first host-kept level after drop/trim. Kill switch off keeps today's mip 0.
+    #[cfg(target_os = "macos")]
+    fn sampled_mip_for_key(
+        &self,
+        key: usize,
+        view_first: u32,
+        view_min_lod: f32,
+        sampler_min_lod: f32,
+    ) -> u32 {
+        if !sample_mip_lod::on() {
+            return 0;
+        }
+        let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
+        let dropped = self.textures.get(&owner).map(|t| t.dropped).unwrap_or(0);
+        sampled_title_mip(view_first, view_min_lod, sampler_min_lod, dropped)
+    }
+
     /// Act on [`sample_mip_content_of`] for a shown sampling bind: same Alias/Upload/Dependency
-    /// actions as the heap path. `pool_alias_gen` is content gen; `live` is the live pool table.
+    /// actions as the heap path. Checks the sampled title mip (not a hardcoded 0).
     #[cfg(target_os = "macos")]
     fn ensure_sample_mip_content(
         &mut self,
@@ -3678,11 +3906,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         live: u64,
         stage: &'static str,
     ) {
-        // Base mip: streamed terrain samples missing content as magenta when the live gen moved.
-        const MIP: u32 = 0;
+        // Sampler/view floors unknown at heap walk: use 0; drop/trim still raises via host_dropped.
+        let mip = self.sampled_mip_for_key(key, 0, 0.0, 0.0);
         let content = self.sample_mip_content_of(
             key,
-            MIP,
+            mip,
             self.pool_alias_gen,
             live,
             SampleDependency::CpuUploaded,
@@ -3694,16 +3922,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         match incomplete {
             SampleContentStage::Alias => {
                 self.host.mirror_index(heap, index);
-                sample_ready::note_mip(key, MIP, stage, "alias");
+                sample_ready::note_mip(key, mip, stage, "alias");
             }
             SampleContentStage::Upload => {
                 self.unloaded.insert(owner);
                 self.host.queue_sample_upload(key);
                 self.host.mirror_index(heap, index);
-                sample_ready::note_mip(key, MIP, stage, "upload");
+                sample_ready::note_mip(key, mip, stage, "upload");
             }
             SampleContentStage::Dependency => {
-                sample_ready::note_mip(key, MIP, stage, "dependency");
+                sample_ready::note_mip(key, mip, stage, "dependency");
             }
         }
     }
@@ -8839,7 +9067,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 #[cfg(test)]
 mod sample_mip_content_tests {
     use super::{
-        SampleContentStage, SampleDependency, SampleMipContent, TextureInfo, sample_mip_content,
+        SampleContentStage, SampleDependency, SampleMipContent, TextureInfo, honest_host_min_lod,
+        honest_sampler_min_lod, sample_mip_content, sampled_title_mip,
     };
     use crate::native::host::mirror_tests::Recording;
     use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
@@ -9314,6 +9543,275 @@ mod sample_mip_content_tests {
         let late = t.sample_mip_content_of(1, 0, live, live, SampleDependency::CpuUploaded);
         assert!(late.ready, "after re-upload, sample must not be reported");
         let _ = (pool_mem1, pool_mem2);
+    }
+
+    #[test]
+    fn mip_lod_honest_min_lod_shifts_clamp_after_trim() {
+        use super::trimmed_lod;
+        trimmed_lod::reset_counts();
+        let _on = trimmed_lod::force(true);
+        assert_eq!(honest_host_min_lod(3.0, 0, 2), 1.0);
+        assert!(trimmed_lod::adjusted() >= 1);
+        assert_eq!(honest_host_min_lod(0.0, 0, 2), 0.0, "zero clamp stays zero in host space");
+        let _off = trimmed_lod::force(false);
+        assert_eq!(
+            honest_host_min_lod(3.0, 0, 2),
+            3.0,
+            "kill switch keeps today's unadjusted clamp"
+        );
+    }
+
+    #[test]
+    fn mip_lod_honest_min_lod_fail_closed_on_non_finite() {
+        use super::trimmed_lod;
+        trimmed_lod::reset_counts();
+        let _on = trimmed_lod::force(true);
+        assert!(
+            honest_host_min_lod(f32::NAN, 0, 1).is_nan(),
+            "non-finite clamp must keep today's value"
+        );
+        assert!(trimmed_lod::uncomputable() >= 1);
+    }
+
+    #[test]
+    fn mip_lod_sampled_title_mip_raises_to_host_dropped_and_sampler_floor() {
+        assert_eq!(sampled_title_mip(0, 0.0, 0.0, 0), 0);
+        assert_eq!(sampled_title_mip(0, 0.0, 0.0, 2), 2);
+        assert_eq!(sampled_title_mip(1, 1.5, 0.0, 0), 2);
+        assert_eq!(sampled_title_mip(0, 0.0, 3.25, 1), 3);
+    }
+
+    #[test]
+    fn mip_lod_honest_sampler_min_lod_remaps_or_keeps_today() {
+        use super::trimmed_lod;
+        trimmed_lod::reset_counts();
+        let _on = trimmed_lod::force(true);
+        assert_eq!(honest_sampler_min_lod(3.0, 2), Some(1.0));
+        assert_eq!(honest_sampler_min_lod(0.5, 0), None, "no drop: keep today");
+        let _off = trimmed_lod::force(false);
+        assert_eq!(honest_sampler_min_lod(3.0, 2), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mip_lod_readiness_uses_dropped_mip_not_missing_base() {
+        use baremetal_backend::resources::HeapKind;
+        use super::sample_ready;
+        use super::sample_mip_lod;
+        use crate::native::host::MirrorStamp;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let _mip_on = sample_mip_lod::force(true);
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 4,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let mem = vec![0u8; size];
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: mem.as_ptr(),
+                size,
+            },
+        );
+        assert!(t.realize(1));
+        {
+            let tr = t.textures.get_mut(&1).unwrap();
+            tr.uploads = 1;
+            // Host omitted title mip 0; only title mip 1 is uploaded.
+            tr.dropped = 1;
+            tr.uploaded_mips = 1 << 1;
+            tr.blank = false;
+        }
+        t.unloaded.remove(&1);
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(1));
+        let live = t.host.memory.generation();
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], live, 0, false, false, false, Some((1, 1))),
+        );
+        let before = sample_ready::mip_upload_attached();
+        t.ensure_sample_entry_ready(&heap, 0, "draw");
+        assert_eq!(
+            sample_ready::mip_upload_attached(),
+            before,
+            "sampled mip is the kept level; must not treat clear mip-0 bit as Upload"
+        );
+        assert!(!t.unloaded.contains(&1));
+        let _ = (slots, mem);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mip_lod_readiness_miss_on_sampler_floor_mip() {
+        use baremetal_backend::resources::HeapKind;
+        use super::sample_ready;
+        use super::sample_mip_lod;
+        use crate::native::host::MirrorStamp;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let _mip_on = sample_mip_lod::force(true);
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 32,
+            height: 32,
+            depth: 1,
+            mips: 4,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let mem = vec![0u8; size];
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 32,
+                height: 32,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: mem.as_ptr(),
+                size,
+            },
+        );
+        assert!(t.realize(1));
+        {
+            let tr = t.textures.get_mut(&1).unwrap();
+            tr.uploads = 1;
+            tr.dropped = 0;
+            tr.uploaded_mips = 1; // only mip 0
+            tr.blank = false;
+        }
+        t.unloaded.remove(&1);
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(1));
+        let live = t.host.memory.generation();
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], live, 0, false, false, false, Some((1, 1))),
+        );
+        assert_eq!(
+            t.sample_entry_content_ready_at(&heap, 0, live, 0, 0.0, 2.0),
+            Err(SampleContentStage::Upload),
+            "sampler MinLOD 2 must check mip 2, not mip 0"
+        );
+        let before = sample_ready::mip_upload_attached();
+        // ensure path uses dropped floor only (sampler unknown); force via content_ready action:
+        let mip = sampled_title_mip(0, 0.0, 2.0, 0);
+        assert_eq!(mip, 2);
+        let content = t.sample_mip_content_of(1, mip, t.pool_alias_gen, live, SampleDependency::CpuUploaded);
+        assert_eq!(content.incomplete, Some(SampleContentStage::Upload));
+        assert_eq!(sample_ready::mip_upload_attached(), before);
+        let _ = (slots, mem);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mip_lod_readiness_kill_switch_keeps_mip_zero_check() {
+        use baremetal_backend::resources::HeapKind;
+        use super::sample_ready;
+        use super::sample_mip_lod;
+        use crate::native::host::MirrorStamp;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let _mip_off = sample_mip_lod::force(false);
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 4,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let mem = vec![0u8; size];
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: mem.as_ptr(),
+                size,
+            },
+        );
+        assert!(t.realize(1));
+        {
+            let tr = t.textures.get_mut(&1).unwrap();
+            tr.uploads = 1;
+            tr.dropped = 1;
+            tr.uploaded_mips = 1 << 1;
+            tr.blank = false;
+        }
+        t.unloaded.remove(&1);
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(1));
+        let live = t.host.memory.generation();
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], live, 0, false, false, false, Some((1, 1))),
+        );
+        let before = sample_ready::mip_upload_attached();
+        let non_base_before = sample_ready::mip_non_base();
+        t.ensure_sample_entry_ready(&heap, 0, "draw");
+        assert!(
+            sample_ready::mip_upload_attached() > before,
+            "SAMPLE_MIP_LOD=0 must keep today's mip-0 Upload when bit 0 is clear"
+        );
+        assert_eq!(
+            sample_ready::mip_non_base(),
+            non_base_before,
+            "mip-0 miss must not count as non-base"
+        );
+        let _ = (slots, mem);
     }
 }
 
