@@ -1196,6 +1196,25 @@ pub struct ReplayStats {
     pub waiting: usize,
 }
 
+/// Whether a manifest entry is a graphics (render/mesh) first-bind that the put_off storm covers.
+/// Compute is excluded: `before_title` already prepares those.
+pub fn is_prewarm_gfx_entry(kind: ManifestKind) -> bool {
+    matches!(kind, ManifestKind::Render | ManifestKind::Mesh)
+}
+
+/// Graphics entries selected by the put_off/first-bind rule (render + mesh), not by hash or scene.
+pub fn select_prewarm_gfx_entries(entries: &[PipelineManifestKey]) -> Vec<&PipelineManifestKey> {
+    entries
+        .iter()
+        .filter(|e| is_prewarm_gfx_entry(e.kind))
+        .collect()
+}
+
+/// How many manifest entries the graphics off-frame path must cover.
+pub fn prewarm_gfx_manifest_coverage(entries: &[PipelineManifestKey]) -> usize {
+    select_prewarm_gfx_entries(entries).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1505,5 +1524,24 @@ compute b4101c1d5cf8a990
         let mut seen = None;
         note_manifest_line_at(&path, line.to_string(), &mut seen);
         assert_eq!(read_manifest_body(&path), format!("{line}\n"));
+    }
+
+    #[test]
+    fn prewarm_gfx_selects_render_and_mesh_not_compute() {
+        let text = "\
+v2 compute stages=compute:aaaaaaaaaaaaaaaa rect=0 one=0 exact=1
+v2 render stages=vertex:bbbbbbbbbbbbbbbb,pixel:cccccccccccccccc rect=0 one=0 exact=1 color=[Rgba8Unorm] depth=None
+v2 mesh stages=mesh:dddddddddddddddd,pixel:eeeeeeeeeeeeeeee rect=0 one=0 exact=1 color=[Rgba8Unorm] depth=None
+compute ffffffffffffffff
+";
+        let entries = parse_manifest_entries(text);
+        assert_eq!(entries.len(), 4);
+        let gfx = select_prewarm_gfx_entries(&entries);
+        assert_eq!(prewarm_gfx_manifest_coverage(&entries), 2);
+        assert_eq!(gfx.len(), 2);
+        assert!(gfx.iter().all(|e| is_prewarm_gfx_entry(e.kind)));
+        assert!(gfx.iter().any(|e| e.kind == ManifestKind::Render));
+        assert!(gfx.iter().any(|e| e.kind == ManifestKind::Mesh));
+        assert!(!is_prewarm_gfx_entry(ManifestKind::Compute));
     }
 }
