@@ -35,10 +35,10 @@ use std::time::{Duration, Instant};
 /// the history is dropped.
 pub const STALL: Duration = Duration::from_millis(250);
 
-/// Default raw frame interval limit (42 ms = ~23.8 raw FPS) above which interpolation auto-bypasses:
-/// keeps frame generation crisp once raw frame times drop under 42 ms, while slow frames and
-/// loading/hitch stalls (> 42 ms) fail closed and re-arm after [`SLOW_REARM_FRAMES`] consecutive
-/// eligible frames. Override via `BAREMETAL_INTERP_MAX_MS` (clamped to 20..=200 ms).
+/// Default raw frame interval limit (42 ms = ~23.8 raw FPS) above which interpolation auto-bypasses
+/// the midpoint (safety). Mere hitches keep history; gaps over [`STALL`] still reset. Re-arms after
+/// [`SLOW_REARM_FRAMES`] consecutive eligible frames. Override via `BAREMETAL_INTERP_MAX_MS`
+/// (clamped to 20..=200 ms).
 pub const SLOW_FRAME: Duration = Duration::from_millis(42);
 
 /// Resolve the configured slow-frame bypass limit from `BAREMETAL_INTERP_MAX_MS` (default 42 ms).
@@ -181,7 +181,8 @@ pub enum Step {
     /// Keep this picture as the previous one; encode nothing.
     Keep,
     /// Raw frame time exceeded [`SLOW_FRAME`] or is waiting for [`SLOW_REARM_FRAMES`] good
-    /// frames to re-arm: do not emit an interpolated frame and reset on the next eligible encode.
+    /// frames to re-arm: do not emit an interpolated frame (safety bypass). History is kept when
+    /// the surface identity is unchanged; only a gap over [`STALL`] arms a reset.
     Bypass,
     /// Encode the picture between the previous one and this one, then keep this one.
     Encode {
@@ -200,7 +201,7 @@ pub enum Step {
 pub enum ResetReason {
     /// First picture, or presented size / format / input geometry changed.
     Picture,
-    /// Raw frame over the slow limit, or still in slow re-arm hysteresis.
+    /// Gap over [`STALL`] (pause / load) entered through the slow-frame path.
     Slow,
     /// No real depth/motion inputs for this frame.
     NoInputs,
@@ -382,25 +383,30 @@ impl PresentPair {
         }
         let gap = gap.unwrap_or_default();
         if gap > self.slow_frame {
+            // Stall (pause/load) genuinely invalidates temporal history; a mere hitch does not —
+            // surface identity is unchanged, so only skip the midpoint (safety bypass).
             if gap > STALL {
                 self.counters.stalls += 1;
+                self.arm_reset(ResetReason::Slow);
             }
             self.pace.clear();
             self.slow_bypass = true;
             self.good_since_slow = 0;
-            self.arm_reset(ResetReason::Slow);
             self.counters.skipped_slow += 1;
             return Step::Bypass;
         }
         if self.slow_bypass {
             self.good_since_slow += 1;
             if self.good_since_slow < SLOW_REARM_FRAMES {
-                self.arm_reset(ResetReason::Slow);
                 self.counters.skipped_slow += 1;
                 return Step::Bypass;
             }
             self.slow_bypass = false;
             self.good_since_slow = 0;
+            // Mere-slow rearm: hold midpoints for warm-up without discarding MetalFX history.
+            if !self.reset_next {
+                self.since_reset = 0;
+            }
         }
         let reset = std::mem::take(&mut self.reset_next);
         self.since_reset = if reset {
@@ -869,6 +875,83 @@ mod latency_bound_tests {
         assert_eq!(pair.counters.reset_upscale, 0);
     }
 
+    /// Mere slow hitch: bypass + skipped_slow only; history survives (not a reset reason).
+    #[test]
+    fn mere_slow_hitch_is_bypass_not_history_reset() {
+        let mut pair = PresentPair::with_slow_frame(Mode::On, SLOW_FRAME);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 33, 66, 108] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        let resets_before = pair.counters.resets;
+        assert_eq!(pair.real_frame(t + ms(151), pic), Step::Bypass);
+        assert_eq!(pair.real_frame(t + ms(187), pic), Step::Bypass);
+        match pair.real_frame(t + ms(223), pic) {
+            Step::Encode {
+                reset: false,
+                ready: None,
+                ..
+            } => {}
+            other => panic!("mere slow rearm must keep history, got {other:?}"),
+        }
+        assert_eq!(pair.counters.skipped_slow, 2);
+        assert_eq!(pair.counters.reset_slow, 0, "mere hitch must not count as a reset");
+        assert_eq!(pair.counters.resets, resets_before);
+        assert_eq!(pair.counters.stalls, 0);
+    }
+
+    /// Stall still drops history; movie / picture change still reset.
+    #[test]
+    fn stall_movie_and_picture_change_still_reset_history() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 40, 80, 120] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        let before = pair.counters.resets;
+        assert_eq!(pair.real_frame(t + ms(120) + STALL + ms(1), pic), Step::Bypass);
+        assert_eq!(pair.counters.stalls, 1);
+        assert_eq!(pair.counters.reset_slow, 1);
+        assert_eq!(pair.real_frame(t + ms(120) + STALL + ms(41), pic), Step::Bypass);
+        match pair.real_frame(t + ms(120) + STALL + ms(81), pic) {
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            } => {}
+            other => panic!("stall recovery must reset, got {other:?}"),
+        }
+        assert_eq!(pair.counters.resets, before + 1);
+
+        pair.bypass_movie(t + ms(120) + STALL + ms(200));
+        assert_eq!(pair.counters.reset_movie, 1);
+        match pair.real_frame(t + ms(120) + STALL + ms(240), pic) {
+            Step::Encode { reset: true, .. } => {}
+            other => panic!("movie recovery must reset, got {other:?}"),
+        }
+        let small = Picture {
+            size: [1280, 720],
+            ..pic
+        };
+        let pic_before = pair.counters.reset_picture;
+        assert_eq!(pair.real_frame(t + ms(120) + STALL + ms(280), small), Step::Keep);
+        assert!(pair.counters.reset_picture > pic_before);
+    }
+
     /// A real size/format change still drops history; reason counter is picture-only.
     #[test]
     fn genuine_picture_change_still_resets_with_picture_reason() {
@@ -936,6 +1019,418 @@ mod latency_bound_tests {
     }
 }
 
+/// Decision-table tests (homed here so mere-slow expectations stay with the pair logic).
 #[cfg(test)]
-#[path = "present_pair_tests.rs"]
-mod tests;
+mod decision_tests {
+    use super::*;
+
+    const PICTURE: Picture = Picture {
+        size: [1920, 1080],
+        format: 70,
+        input: [1280, 720],
+        depth_format: 252,
+        motion_format: 65,
+    };
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn feed(pair: &mut PresentPair, start: Instant, times: &[u64]) -> Vec<Step> {
+        times
+            .iter()
+            .map(|t| pair.real_frame(start + ms(*t), PICTURE))
+            .collect()
+    }
+
+    #[test]
+    fn the_switch_values_parse_and_others_are_refused() {
+        assert_eq!(Mode::parse(None), Ok(Mode::Off));
+        assert_eq!(Mode::parse(Some("")), Ok(Mode::Off));
+        assert_eq!(Mode::parse(Some("off")), Ok(Mode::Off));
+        assert_eq!(Mode::parse(Some("0")), Ok(Mode::Off));
+        assert_eq!(Mode::parse(Some("check")), Ok(Mode::Check));
+        assert_eq!(Mode::parse(Some("on")), Ok(Mode::On));
+        assert_eq!(Mode::parse(Some("1")), Ok(Mode::On));
+        let err = Mode::parse(Some("yes")).unwrap_err();
+        assert!(err.contains("yes") && err.contains("check"), "{err}");
+    }
+
+    #[test]
+    fn off_does_nothing_and_counts_nothing() {
+        let mut pair = PresentPair::new(Mode::Off);
+        let steps = feed(&mut pair, Instant::now(), &[0, 30, 60, 90]);
+        assert!(steps.iter().all(|s| *s == Step::Off), "{steps:?}");
+        assert_eq!(pair.counters, Counters::default());
+    }
+
+    #[test]
+    fn the_first_frame_is_only_kept() {
+        let mut pair = PresentPair::new(Mode::On);
+        assert_eq!(pair.real_frame(Instant::now(), PICTURE), Step::Keep);
+        assert_eq!(pair.counters.real, 1);
+        assert_eq!(pair.counters.encodes, 0);
+        assert_eq!(pair.counters.resets, 1);
+    }
+
+    #[test]
+    fn the_second_frame_encodes_with_a_reset() {
+        let mut pair = PresentPair::new(Mode::On);
+        let steps = feed(&mut pair, Instant::now(), &[0, 40]);
+        assert_eq!(
+            steps[1],
+            Step::Encode {
+                reset: true,
+                delta: ms(40),
+                ready: None
+            }
+        );
+        assert_eq!(pair.counters.encodes, 1);
+        assert_eq!(pair.counters.warm_up, 1);
+    }
+
+    #[test]
+    fn two_warm_up_encodes_are_not_ready_and_the_third_is() {
+        let mut pair = PresentPair::new(Mode::On);
+        let steps = feed(&mut pair, Instant::now(), &[0, 40, 80, 120, 160]);
+        let ready: Vec<_> = steps
+            .iter()
+            .map(|s| match s {
+                Step::Encode { ready, .. } => *ready,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ready, vec![None, None, None, Some(ms(20)), Some(ms(20))]);
+        assert_eq!(pair.counters.encodes, 4);
+        assert_eq!(pair.counters.warm_up, 2);
+        assert_eq!(pair.counters.ready, 2);
+    }
+
+    #[test]
+    fn the_half_interval_is_half_the_median_of_the_last_four_gaps() {
+        let mut pace = Pace::default();
+        let t = Instant::now();
+        for at in [0, 100, 160, 300, 400] {
+            pace.note(t + ms(at));
+        }
+        assert_eq!(pace.half_interval(), Some(ms(50)));
+        pace.note(t + ms(440));
+        pace.note(t + ms(480));
+        assert_eq!(pace.half_interval(), Some(ms(35)));
+    }
+
+    #[test]
+    fn there_is_no_pace_until_two_gaps() {
+        let mut pace = Pace::default();
+        let t = Instant::now();
+        assert_eq!(pace.half_interval(), None);
+        pace.note(t);
+        assert_eq!(pace.half_interval(), None);
+        pace.note(t + ms(40));
+        assert_eq!(pace.half_interval(), None);
+        pace.note(t + ms(80));
+        assert_eq!(pace.half_interval(), Some(ms(20)));
+    }
+
+    #[test]
+    fn warm_without_a_pace_is_not_ready() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        feed(&mut pair, t, &[0, 40, 80, 120]);
+        pair.pace.clear();
+        let step = pair.real_frame(t + ms(160), PICTURE);
+        assert_eq!(
+            step,
+            Step::Encode {
+                reset: false,
+                delta: ms(40),
+                ready: None
+            }
+        );
+        assert_eq!(pair.counters.skipped_pace, 1);
+    }
+
+    /// Mere slow hitch bypasses without discarding history; stall still resets.
+    #[test]
+    fn slow_frame_over_42ms_bypasses_and_rearms_after_two_good_frames() {
+        let mut pair = PresentPair::with_slow_frame(Mode::On, SLOW_FRAME);
+        let t = Instant::now();
+        let warm = feed(&mut pair, t, &[0, 33, 66, 108]);
+        assert!(matches!(warm[3], Step::Encode { ready: Some(_), .. }));
+        let resets_before = pair.counters.resets;
+
+        assert_eq!(pair.real_frame(t + ms(151), PICTURE), Step::Bypass);
+        assert_eq!(pair.real_frame(t + ms(187), PICTURE), Step::Bypass);
+        assert_eq!(
+            pair.real_frame(t + ms(223), PICTURE),
+            Step::Encode {
+                reset: false,
+                delta: ms(36),
+                ready: None
+            }
+        );
+        assert_eq!(
+            pair.real_frame(t + ms(259), PICTURE),
+            Step::Encode {
+                reset: false,
+                delta: ms(36),
+                ready: None
+            }
+        );
+        assert_eq!(
+            pair.real_frame(t + ms(295), PICTURE),
+            Step::Encode {
+                reset: false,
+                delta: ms(36),
+                ready: Some(ms(18))
+            }
+        );
+        assert_eq!(pair.counters.skipped_slow, 2);
+        assert_eq!(pair.counters.reset_slow, 0);
+        assert_eq!(pair.counters.resets, resets_before);
+
+        let mut tuned = PresentPair::with_slow_frame(Mode::On, Duration::from_millis(80));
+        let tuned_warm = feed(&mut tuned, t, &[0, 55, 110, 190]);
+        assert!(matches!(tuned_warm[3], Step::Encode { ready: Some(_), .. }));
+        assert_eq!(tuned.real_frame(t + ms(271), PICTURE), Step::Bypass);
+    }
+
+    #[test]
+    fn oscillating_around_42ms_never_strobes_on() {
+        let mut pair = PresentPair::with_slow_frame(Mode::On, SLOW_FRAME);
+        let t = Instant::now();
+        feed(&mut pair, t, &[0, 33, 66, 99]);
+        let mut now = 99u64;
+        for gap in [43, 33, 43, 33, 43, 33, 43] {
+            now += gap;
+            assert_eq!(
+                pair.real_frame(t + ms(now), PICTURE),
+                Step::Bypass,
+                "gap {gap} ms at t={now} must stay bypassed"
+            );
+        }
+        assert_eq!(pair.counters.skipped_slow, 7);
+        assert_eq!(pair.counters.reset_slow, 0);
+    }
+
+    #[test]
+    fn a_long_stall_resets_and_is_not_halved() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        feed(&mut pair, t, &[0, 40, 80, 120]);
+        let steps = feed(&mut pair, t, &[520, 560, 600, 640, 680, 720]);
+        assert_eq!(steps[0], Step::Bypass);
+        assert_eq!(steps[1], Step::Bypass);
+        assert_eq!(
+            steps[2],
+            Step::Encode {
+                reset: true,
+                delta: ms(40),
+                ready: None
+            }
+        );
+        assert_eq!(
+            steps[3],
+            Step::Encode {
+                reset: false,
+                delta: ms(40),
+                ready: None
+            }
+        );
+        assert_eq!(
+            steps[4],
+            Step::Encode {
+                reset: false,
+                delta: ms(40),
+                ready: Some(ms(20))
+            }
+        );
+        assert_eq!(steps[5], steps[4]);
+        assert_eq!(pair.counters.resets, 2);
+        assert_eq!(pair.counters.stalls, 1);
+        assert_eq!(pair.counters.skipped_slow, 2);
+        assert_eq!(pair.counters.reset_slow, 1);
+    }
+
+    #[test]
+    fn a_size_or_input_change_drops_the_previous_picture() {
+        let mut pair = PresentPair::new(Mode::Check);
+        let t = Instant::now();
+        feed(&mut pair, t, &[0, 40, 80, 120]);
+        let small = Picture {
+            size: [1280, 720],
+            ..PICTURE
+        };
+        assert_eq!(pair.real_frame(t + ms(160), small), Step::Keep);
+        assert_eq!(
+            pair.real_frame(t + ms(200), small),
+            Step::Encode {
+                reset: true,
+                delta: ms(40),
+                ready: None
+            }
+        );
+        let drs = Picture {
+            input: [960, 540],
+            ..small
+        };
+        assert_eq!(pair.real_frame(t + ms(240), drs), Step::Keep);
+        assert_eq!(
+            pair.real_frame(t + ms(280), drs),
+            Step::Encode {
+                reset: true,
+                delta: ms(40),
+                ready: None
+            }
+        );
+        assert_eq!(pair.counters.resets, 3);
+    }
+
+    #[test]
+    fn a_format_change_drops_the_previous_picture() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        feed(&mut pair, t, &[0, 40, 80, 120]);
+        let hdr = Picture {
+            format: 90,
+            ..PICTURE
+        };
+        assert_eq!(pair.real_frame(t + ms(160), hdr), Step::Keep);
+        assert!(matches!(
+            pair.real_frame(t + ms(200), hdr),
+            Step::Encode { reset: true, .. }
+        ));
+        let depth_changed = Picture {
+            depth_format: 55,
+            ..hdr
+        };
+        assert_eq!(pair.real_frame(t + ms(240), depth_changed), Step::Keep);
+    }
+
+    #[test]
+    fn a_scene_cut_resets_the_next_encode() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        feed(&mut pair, t, &[0, 40, 80, 120]);
+        pair.reset();
+        let steps = feed(&mut pair, t, &[160, 200, 240]);
+        assert_eq!(
+            steps[0],
+            Step::Encode {
+                reset: true,
+                delta: ms(40),
+                ready: None
+            }
+        );
+        assert!(matches!(steps[1], Step::Encode { ready: None, .. }));
+        assert_eq!(
+            steps[2],
+            Step::Encode {
+                reset: false,
+                delta: ms(40),
+                ready: Some(ms(20))
+            }
+        );
+    }
+
+    #[test]
+    fn missing_inputs_and_movie_bypass_force_reset_on_recovery() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        feed(&mut pair, t, &[0, 40, 80, 120]);
+        pair.bypass_no_inputs(t + ms(160));
+        assert_eq!(pair.counters.skipped_no_inputs, 1);
+        let step = pair.real_frame(t + ms(200), PICTURE);
+        assert_eq!(
+            step,
+            Step::Encode {
+                reset: true,
+                delta: ms(40),
+                ready: None
+            }
+        );
+        feed(&mut pair, t, &[240, 280]);
+        pair.bypass_movie(t + ms(320));
+        let step = pair.real_frame(t + ms(360), PICTURE);
+        assert_eq!(
+            step,
+            Step::Encode {
+                reset: true,
+                delta: ms(40),
+                ready: None
+            }
+        );
+    }
+
+    #[test]
+    fn check_is_ready_as_on_and_the_caller_counts_what_it_shows() {
+        let t = Instant::now();
+        let mut check = PresentPair::new(Mode::Check);
+        let mut on = PresentPair::new(Mode::On);
+        let times = [0, 40, 80, 120, 160];
+        assert_eq!(feed(&mut check, t, &times), feed(&mut on, t, &times));
+        on.shown();
+        on.no_drawable();
+        on.failed();
+        assert_eq!(
+            (
+                on.counters.shown,
+                on.counters.skipped_no_drawable,
+                on.counters.failed
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(check.counters.shown, 0);
+    }
+
+    #[test]
+    fn a_detected_cut_is_counted_and_resets_the_next_encode() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        feed(&mut pair, t, &[0, 40, 80, 120]);
+        let before = pair.counters.resets;
+        pair.cut();
+        let steps = feed(&mut pair, t, &[160, 200, 240]);
+        assert!(
+            matches!(
+                steps[0],
+                Step::Encode {
+                    reset: true,
+                    ready: None,
+                    ..
+                }
+            ),
+            "{steps:?}"
+        );
+        assert!(matches!(steps[1], Step::Encode { ready: None, .. }));
+        assert!(matches!(steps[2], Step::Encode { ready: Some(_), .. }));
+        assert_eq!((pair.counters.cuts, pair.counters.resets), (1, before + 1));
+    }
+
+    #[test]
+    fn a_cut_after_a_stall_is_one_reset() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        feed(&mut pair, t, &[0, 40, 80, 120]);
+        let before = pair.counters.resets;
+        feed(&mut pair, t, &[1000]);
+        pair.cut();
+        pair.cut();
+        feed(&mut pair, t, &[1040, 1080]);
+        assert_eq!((pair.counters.cuts, pair.counters.stalls), (2, 1));
+        assert_eq!(
+            pair.counters.resets,
+            before + 1,
+            "stall and cuts before the next encode coalesce into one pending reset"
+        );
+    }
+
+    #[test]
+    fn a_difference_above_the_threshold_is_a_cut() {
+        assert!(!is_cut(0.0));
+        assert!(!is_cut(CUT));
+        assert!(is_cut(CUT + 0.01));
+        assert!(is_cut(1.0));
+        assert!(!is_cut(f32::NAN), "an unknown difference is no cut");
+    }
+}
