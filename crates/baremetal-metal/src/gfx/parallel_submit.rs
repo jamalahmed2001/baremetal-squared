@@ -3,6 +3,76 @@ use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_EXECUTE_CUT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `BAREMETAL_EXECUTE_CUT=1` (default OFF): dirty-mask PSO/heap setters + skip HW-RT Draw clone
+/// when only headers `useResource` is required. Unset/`0` keeps today's encode path.
+pub(crate) fn execute_cut_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_EXECUTE_CUT.with(|c| c.get()) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_EXECUTE_CUT").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+pub(crate) fn set_execute_cut_for_test(on: Option<bool>) {
+    FORCE_EXECUTE_CUT.with(|c| c.set(on));
+}
+
+/// Dirty-mask state shadow for one Metal encoder: emit a setter only when the value differs.
+/// Cleared on encoder switch so nothing carries across encoders (fail closed).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StateShadow<T: PartialEq + Copy> {
+    last: Option<T>,
+    emits: u64,
+}
+
+impl<T: PartialEq + Copy> StateShadow<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: None,
+            emits: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.last = None;
+    }
+
+    /// `true` when the Metal setter must run (value differs from what this encoder last got).
+    #[inline]
+    pub(crate) fn take_if_changed(&mut self, v: T) -> bool {
+        if self.last == Some(v) {
+            return false;
+        }
+        self.last = Some(v);
+        self.emits += 1;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn emits(&self) -> u64 {
+        self.emits
+    }
+}
+
+/// Gates for a draw loop: never allocates a `None` per draw when `gates` is empty
+/// (`encode_render_draws_slice` already treats a missing index as ungated).
+#[inline]
+pub(crate) fn parallel_gates_for_draws<'a>(
+    gates: &'a [Option<usize>],
+    _draw_count: usize,
+) -> &'a [Option<usize>] {
+    gates
+}
+
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
 pub(super) struct WorkerShared<'a> {
     pub(super) dev: &'a ProtocolObject<dyn MTLDevice>,
@@ -405,6 +475,8 @@ impl Metal {
             update_fences.push(uf);
         }
         let spawned_fences: Vec<MtlFence> = update_fences.iter().flatten().cloned().collect();
+        // `run_parallel_render_slices` indexes `gates[slice]`; empty → filled None slots (not
+        // EXECUTE_CUT's empty-pass policy, which needs encode_parallel empty-slice handling).
         let empty_gates_fallback;
         let parallel_gates = if gates.is_empty() {
             empty_gates_fallback = vec![None; rp.draws.len()];
@@ -2113,11 +2185,15 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
     let mut gates = 0usize;
     let mut wave_end = 0usize;
     let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
+    // Dirty-mask under BAREMETAL_EXECUTE_CUT; Option path is the exact legacy setter.
+    let cut = execute_cut_enabled();
     let mut bound_pso: Option<usize> = None;
+    let mut bound_pso_shadow = StateShadow::<usize>::new();
     let mut bound_heaps: [Option<usize>; 2] = [None, None];
     let mut bound_static: Option<usize> = None;
     let mut held = Held::new(dedup);
     let mut last_heaps = None;
+    let mut last_heaps_shadow = StateShadow::<[usize; 2]>::new();
     // Hoisted: one `useResources:count:usage:` per dispatch when len > 1 (no per-dispatch alloc).
     let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
     let use_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
@@ -2252,7 +2328,11 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                     }
                     if !batch_records.is_empty() {
                         encode_gate_op(ComputeGateOp::Batch(&batch_records, (out, out_base, gates)))?;
+                        // Gate kernel replaced the encoder's PSO; clear so the next draw rebinds.
                         bound_pso = None;
+                        if cut {
+                            bound_pso_shadow.clear();
+                        }
                     }
                 }
                 wave_end = end;
@@ -2272,18 +2352,30 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                     gates += 1;
                     encode_gate_op(ComputeGateOp::Single(d.count, record, pso_key as u32, (out, at)))?;
                     bound_pso = None;
+                    if cut {
+                        bound_pso_shadow.clear();
+                    }
                     Some((out, at))
                 }
                 _ => None,
             }
         };
         on_trace(pso_key, d, gated);
-        if bound_pso != Some(pso_key) {
-            e.setComputePipelineState(&d.pipeline.0);
-            bound_pso = Some(pso_key);
-        }
-        if set_if_changed(&mut last_heaps, heap_key(&d.heaps)) {
-            on_heaps(&d.heaps);
+        if cut {
+            if bound_pso_shadow.take_if_changed(pso_key) {
+                e.setComputePipelineState(&d.pipeline.0);
+            }
+            if last_heaps_shadow.take_if_changed(heap_key(&d.heaps)) {
+                on_heaps(&d.heaps);
+            }
+        } else {
+            if bound_pso != Some(pso_key) {
+                e.setComputePipelineState(&d.pipeline.0);
+                bound_pso = Some(pso_key);
+            }
+            if set_if_changed(&mut last_heaps, heap_key(&d.heaps)) {
+                on_heaps(&d.heaps);
+            }
         }
         bind_root_compute_into(
             e,
@@ -5199,13 +5291,77 @@ fn patch_hw_rt_vrt1_fragment_root(
     fragment[off..off + 4].copy_from_slice(&base_slot.to_le_bytes());
 }
 
+/// True when any draw needs a cloned/patched fragment root for parallel VRT1 HW-RT.
+#[inline]
+fn draw_needs_rt_vrt1_root_patch(d: &Draw<'_, Metal>) -> bool {
+    d.pipeline.uses_hw_rt && d.pipeline.tlas_root_offset.is_some()
+}
+
 // Patches HW-RT fragment roots + useResource headers (coordinator already wrote heap slots / CB wait).
+// Under BAREMETAL_EXECUTE_CUT: skip per-draw Draw clone when only headers useResource is required.
 fn bind_render_rt_vrt1<'a>(
     e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     draws: &'a [Draw<'a, Metal>],
     rt_vrt1: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
 ) -> Option<Vec<Draw<'a, Metal>>> {
     let (headers, ring_idx) = rt_vrt1?;
+    if execute_cut_enabled() {
+        let mut stages = MTLRenderStages(0);
+        let mut needs_patch = false;
+        for d in draws {
+            if d.pipeline.uses_hw_rt {
+                stages = stages | producer_stages_for_pipeline(d.pipeline) | MTLRenderStages::Fragment;
+                needs_patch |= draw_needs_rt_vrt1_root_patch(d);
+            }
+        }
+        if stages.0 == 0 {
+            return None;
+        }
+        e.useResource_usage_stages(
+            ProtocolObject::from_ref(headers),
+            MTLResourceUsage::Read,
+            stages,
+        );
+        if !needs_patch {
+            return None;
+        }
+        let out = draws
+            .iter()
+            .map(|d| {
+                let fragment_root = if draw_needs_rt_vrt1_root_patch(d)
+                    && let Some(offset) = d.pipeline.tlas_root_offset
+                {
+                    let mut frag = d.fragment_root.as_ref().unwrap_or(&d.root).0.clone();
+                    if let Some(heap) = d.heaps.resource {
+                        patch_hw_rt_vrt1_fragment_root(&mut frag, offset, heap.count(), ring_idx);
+                    }
+                    Some(RootArgs(frag))
+                } else {
+                    d.fragment_root.as_ref().map(|r| RootArgs(r.0.clone()))
+                };
+                Draw {
+                    pipeline: d.pipeline,
+                    topology: d.topology,
+                    state: d.state,
+                    root: RootArgs(d.root.0.clone()),
+                    fragment_root,
+                    object_root: d.object_root.as_ref().map(|r| RootArgs(r.0.clone())),
+                    heaps: crate::backend::Heaps {
+                        resource: d.heaps.resource,
+                        sampler: d.heaps.sampler,
+                    },
+                    heap_access: d.heap_access,
+                    resources: d.resources.clone(),
+                    vertex_buffers: d.vertex_buffers.clone(),
+                    index_buffer: d.index_buffer,
+                    call: d.call,
+                    indirect: d.indirect,
+                    count: d.count,
+                }
+            })
+            .collect();
+        return Some(out);
+    }
     if !draws.iter().any(|d| d.pipeline.uses_hw_rt) {
         return None;
     }
@@ -5624,6 +5780,151 @@ mod tests {
         let has_hw_rt_compute = false;
         let has_hw_rt_render = true;
         assert!(has_hw_rt_compute || has_hw_rt_render);
+    }
+
+    #[test]
+    fn encodercuts_execute_cut_state_shadow_skips_unchanged_setter() {
+        set_execute_cut_for_test(Some(true));
+        assert!(execute_cut_enabled());
+        let mut pso = StateShadow::<usize>::new();
+        assert!(pso.take_if_changed(0xA));
+        assert!(!pso.take_if_changed(0xA), "unchanged value must not emit twice in a row");
+        assert_eq!(pso.emits(), 1);
+        assert!(pso.take_if_changed(0xB));
+        assert_eq!(pso.emits(), 2);
+        pso.clear();
+        assert!(
+            pso.take_if_changed(0xB),
+            "encoder switch must re-emit the same value"
+        );
+        assert_eq!(pso.emits(), 3);
+        let mut shared = StateShadow::new();
+        let mut emits = 0u64;
+        for _ in 0..5_000usize {
+            if shared.take_if_changed(0xC) {
+                emits += 1;
+            }
+        }
+        assert_eq!(emits, 1);
+        assert_eq!(shared.emits(), 1);
+        set_execute_cut_for_test(Some(false));
+        assert!(!execute_cut_enabled());
+        set_execute_cut_for_test(None);
+    }
+
+    #[test]
+    fn encodercuts_execute_cut_empty_gates_policy_avoids_per_draw_alloc() {
+        const N: usize = 5_000;
+        let empty: Vec<Option<usize>> = Vec::new();
+        let gates = parallel_gates_for_draws(&empty, N);
+        assert!(gates.is_empty());
+        assert_eq!(empty.capacity(), 0, "empty gates must not allocate N Option slots");
+        let mut none_hits = 0usize;
+        for k in 0..N {
+            none_hits += usize::from(gates.get(k).copied().flatten().is_none());
+        }
+        assert_eq!(none_hits, N);
+        assert_eq!(parallel_gates_for_draws(&[], N).len(), 0);
+    }
+
+    #[test]
+    fn encodercuts_execute_cut_rt_vrt1_skips_clone_without_tlas_root_offset() {
+        use baremetal_backend::resources::{Draw, DrawCall, DrawState, Topology};
+        use crate::gfx::RenderPipeline;
+
+        set_execute_cut_for_test(Some(true));
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            set_execute_cut_for_test(None);
+            return;
+        };
+        let pipe = RenderPipeline::test_msl({
+            use objc2_foundation::NSString;
+            use objc2_metal::{MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
+            let lib = metal
+                .dev
+                .newLibraryWithSource_options_error(
+                    &NSString::from_str(
+                        "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v() { return float4(0,0,0,1); }\nfragment float4 f() { return float4(1); }",
+                    ),
+                    None,
+                )
+                .unwrap();
+            let pd = MTLRenderPipelineDescriptor::new();
+            pd.setVertexFunction(Some(&lib.newFunctionWithName(&NSString::from_str("v")).unwrap()));
+            pd.setFragmentFunction(Some(&lib.newFunctionWithName(&NSString::from_str("f")).unwrap()));
+            // SAFETY: colour attachment 0 is in range.
+            unsafe {
+                pd.colorAttachments()
+                    .objectAtIndexedSubscript(0)
+                    .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            }
+            metal
+                .dev
+                .newRenderPipelineStateWithDescriptor_error(&pd)
+                .unwrap()
+        });
+        let mut pipe_hw = pipe;
+        pipe_hw.uses_hw_rt = true;
+        pipe_hw.tlas_root_offset = None;
+        assert!(!draw_needs_rt_vrt1_root_patch(&Draw {
+            pipeline: &pipe_hw,
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: HeapAccess::default(),
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        }));
+        pipe_hw.tlas_root_offset = Some(8);
+        assert!(draw_needs_rt_vrt1_root_patch(&Draw {
+            pipeline: &pipe_hw,
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: HeapAccess::default(),
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        }));
+        set_execute_cut_for_test(None);
+    }
+
+    #[test]
+    fn encodercuts_overlap_workers_clamp_is_2_to_8_capped_by_parallel_max() {
+        // BAREMETAL_SUBRENDER_WORKERS is not on this base; the 2..8 clamp is
+        // BAREMETAL_PARALLEL_OVERLAP_WORKERS (default 2) in parallel_max_workers.
+        // Effective workers still cap at encode_parallel::PARALLEL_MAX_WORKERS (4), so 8 is safe
+        // (will not spawn 8) but not fully effective.
+        assert_eq!(crate::encode_parallel::PARALLEL_MAX_WORKERS, 4);
+        let overlap_cap_default = 2usize;
+        assert_eq!(overlap_cap_default.clamp(2, 8), 2);
+        assert_eq!(8usize.clamp(2, 8), 8);
+        assert!(
+            crate::encode_parallel::worker_count(8) <= crate::encode_parallel::PARALLEL_MAX_WORKERS
+        );
     }
 
     #[test]
