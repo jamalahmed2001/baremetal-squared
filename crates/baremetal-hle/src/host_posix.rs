@@ -35,6 +35,7 @@ mod unwinding;
 mod sync;
 pub use sync::set_wait_flush_hook;
 mod system;
+mod thread_race;
 pub(crate) mod ucrt;
 mod winhttp;
 mod winsock;

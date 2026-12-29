@@ -2045,11 +2045,14 @@ pub extern "system" fn FlsSetValue(index: u32, value: usize) -> i32 {
 
 // Reusable 8 MiB workers for `SubmitThreadpoolWork`, and 8 MiB timer workers for
 // `SetThreadpoolTimer`. Callbacks use the Windows ABI `(instance, context, object)`.
+// Create/queue/timer hold Arc clones; Close drops the create handle only (cancel may leave queue refs).
 pub(crate) struct PoolObject {
     callback: usize,
     context: usize,
     state: Mutex<PoolState>,
     changed: Condvar,
+    /// Set on the first `Close*`; further submit/set is fail-closed.
+    closed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -2081,7 +2084,7 @@ impl PoolState {
 static INSTANCE: u64 = 0;
 
 struct WorkPool {
-    state: Mutex<(std::collections::VecDeque<(&'static PoolObject, u64)>, usize)>,
+    state: Mutex<(std::collections::VecDeque<(Arc<PoolObject>, u64)>, usize)>,
     ready: Condvar,
 }
 
@@ -2091,12 +2094,12 @@ static WORK_POOL: WorkPool = WorkPool {
 };
 
 impl WorkPool {
-    fn submit(&'static self, object: &'static PoolObject, ticket: u64) {
+    fn submit(&self, object: Arc<PoolObject>, ticket: u64) {
         let mut state = lock(&self.state);
         state.0.push_back((object, ticket));
         if state.0.len() > state.1 {
             let _ = thread::spawn("win32-pool", super::MIN_STACK, move || {
-                self.work();
+                WORK_POOL.work();
                 0
             });
         } else {
@@ -2122,31 +2125,51 @@ impl WorkPool {
     }
 }
 
-fn new_pool_object(callback: usize, context: usize) -> *mut PoolObject {
-    Box::into_raw(Box::new(PoolObject {
+fn new_pool_object(kind: &str, callback: usize, context: usize) -> *mut PoolObject {
+    let object = Arc::new(PoolObject {
         callback,
         context,
         state: Mutex::default(),
         changed: Condvar::new(),
-    }))
+        closed: AtomicBool::new(false),
+    });
+    let ptr = Arc::into_raw(object) as *mut PoolObject;
+    super::thread_race::log_pool_create(kind, callback, context, ptr as usize);
+    ptr
+}
+
+/// One borrowed `Arc` for a live create-handle pointer (null → none).
+fn pool_arc(ptr: *mut PoolObject) -> Option<Arc<PoolObject>> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: a pointer from `new_pool_object` whose create handle is still held, or
+    // an outstanding queue/timer clone still keeps the allocation alive.
+    unsafe {
+        Arc::increment_strong_count(ptr);
+        Some(Arc::from_raw(ptr))
+    }
 }
 
 impl PoolObject {
-    fn invoke(&'static self) {
+    fn invoke(&self) {
+        let instance = &raw const INSTANCE as u64;
+        super::thread_race::log_pool_invoke(
+            self as *const Self as usize,
+            self.callback,
+            self.context,
+            instance,
+        );
         // SAFETY: the title's `TP_WORK_CALLBACK` or `TP_TIMER_CALLBACK`.
         unsafe {
             native::call_win64(
                 self.callback,
-                &[
-                    &raw const INSTANCE as u64,
-                    self.context as u64,
-                    self as *const Self as u64,
-                ],
+                &[instance, self.context as u64, self as *const Self as u64],
             )
         };
     }
 
-    fn run_queued(&'static self, ticket: u64) {
+    fn run_queued(self: &Arc<Self>, ticket: u64) {
         let mut state = lock(&self.state);
         if !state.take_queued(ticket) {
             return;
@@ -2159,24 +2182,34 @@ impl PoolObject {
         self.changed.notify_all();
     }
 
-    fn submit_work(&'static self) {
+    fn submit_work(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let ticket = lock(&self.state).queue_callback();
-        WORK_POOL.submit(self, ticket);
+        super::thread_race::log_pool_submit(
+            Arc::as_ptr(self) as usize,
+            self.callback,
+            self.context,
+            ticket,
+        );
+        WORK_POOL.submit(Arc::clone(self), ticket);
     }
 
-    fn submit_timer(&'static self, state: &mut PoolState, delay: Duration, period: Duration) {
+    fn submit_timer(self: &Arc<Self>, state: &mut PoolState, delay: Duration, period: Duration) {
         let generation = state.timer_generation;
         let armed = Instant::now();
         // An immediately due callback is queued before the submitting call returns.
         let mut ticket = delay.is_zero().then(|| state.queue_callback());
+        let object = Arc::clone(self);
         let _ = thread::spawn("win32-timer", super::MIN_STACK, move || {
-            let mut state = lock(&self.state);
+            let mut state = lock(&object.state);
             let mut delay = delay.saturating_sub(armed.elapsed());
             loop {
                 let run = if let Some(epoch) = ticket.take() {
                     state.take_queued(epoch)
                 } else {
-                    (state, _) = self
+                    (state, _) = object
                         .changed
                         .wait_timeout_while(state, delay, |s| s.timer_generation == generation)
                         .unwrap_or_else(|e| e.into_inner());
@@ -2189,10 +2222,10 @@ impl PoolObject {
                 if run {
                     state.running += 1;
                     drop(state);
-                    self.invoke();
-                    state = lock(&self.state);
+                    object.invoke();
+                    state = lock(&object.state);
                     state.running -= 1;
-                    self.changed.notify_all();
+                    object.changed.notify_all();
                 }
                 if period.is_zero() || state.timer_generation != generation {
                     break;
@@ -2218,6 +2251,22 @@ impl PoolObject {
                 .unwrap_or_else(|e| e.into_inner()),
         );
     }
+
+    /// First close only: wait out running work, then drop the create-handle ref.
+    fn close_handle(self: &Arc<Self>, ptr: *mut PoolObject, cancel: bool) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if cancel {
+            let mut state = lock(&self.state);
+            state.timer_generation = state.timer_generation.wrapping_add(1);
+            self.changed.notify_all();
+            drop(state);
+        }
+        self.wait_idle(cancel);
+        // SAFETY: drops the `Arc::into_raw` from create; queue/timer clones may remain.
+        unsafe { Arc::decrement_strong_count(ptr) };
+    }
 }
 
 pub extern "system" fn CreateThreadpoolWork(
@@ -2225,23 +2274,28 @@ pub extern "system" fn CreateThreadpoolWork(
     context: usize,
     _environment: *const c_void,
 ) -> *mut PoolObject {
-    new_pool_object(callback, context)
+    new_pool_object("work", callback, context)
 }
 
 pub extern "system" fn SubmitThreadpoolWork(work: *mut PoolObject) {
-    // SAFETY: pool objects live for the life of the process.
-    let o = unsafe { &*work };
+    let Some(o) = pool_arc(work) else {
+        return;
+    };
     o.submit_work();
 }
 
 pub extern "system" fn WaitForThreadpoolWorkCallbacks(work: *mut PoolObject, cancel: i32) {
-    // SAFETY: as above.
-    unsafe { &*work }.wait_idle(cancel != 0);
+    let Some(o) = pool_arc(work) else {
+        return;
+    };
+    o.wait_idle(cancel != 0);
 }
 
 pub extern "system" fn CloseThreadpoolWork(work: *mut PoolObject) {
-    // SAFETY: as above.
-    unsafe { &*work }.wait_idle(false);
+    let Some(o) = pool_arc(work) else {
+        return;
+    };
+    o.close_handle(work, false);
 }
 
 pub extern "system" fn CreateThreadpoolTimer(
@@ -2249,7 +2303,7 @@ pub extern "system" fn CreateThreadpoolTimer(
     context: usize,
     _environment: *const c_void,
 ) -> *mut PoolObject {
-    new_pool_object(callback, context)
+    new_pool_object("timer", callback, context)
 }
 
 pub extern "system" fn SetThreadpoolTimer(
@@ -2258,8 +2312,12 @@ pub extern "system" fn SetThreadpoolTimer(
     period_ms: u32,
     _window_ms: u32,
 ) {
-    // SAFETY: as above.
-    let o = unsafe { &*timer };
+    let Some(o) = pool_arc(timer) else {
+        return;
+    };
+    if o.closed.load(Ordering::Acquire) {
+        return;
+    }
     let mut state = lock(&o.state);
     state.timer_generation = state.timer_generation.wrapping_add(1);
     o.changed.notify_all();
@@ -2275,13 +2333,17 @@ pub extern "system" fn SetThreadpoolTimer(
 }
 
 pub extern "system" fn WaitForThreadpoolTimerCallbacks(timer: *mut PoolObject, cancel: i32) {
-    // SAFETY: as above.
-    unsafe { &*timer }.wait_idle(cancel != 0);
+    let Some(o) = pool_arc(timer) else {
+        return;
+    };
+    o.wait_idle(cancel != 0);
 }
 
 pub extern "system" fn CloseThreadpoolTimer(timer: *mut PoolObject) {
-    SetThreadpoolTimer(timer, std::ptr::null(), 0, 0);
-    WaitForThreadpoolTimerCallbacks(timer, 1);
+    let Some(o) = pool_arc(timer) else {
+        return;
+    };
+    o.close_handle(timer, true);
 }
 
 pub extern "system" fn CallbackMayRunLong(_instance: *const c_void) -> i32 {
@@ -3659,6 +3721,79 @@ mod tests {
         assert_eq!(super::super::GetLastError(), ERROR_GEN_FAILURE);
     }
 
+    /// Close must drop the create ref while a cancelled `WORK_POOL` entry may still hold an Arc
+    /// (#pool lifetime / transition crash). Reverting to leak-forever or `Box::from_raw` fails this.
+    #[test]
+    fn poollife_close_drops_create_ref_while_cancelled_queue_arc_keeps_alive() {
+        let work = CreateThreadpoolWork(0x10, 0x20, std::ptr::null());
+        assert!(!work.is_null());
+        let keep = pool_arc(work).expect("live handle");
+        assert_eq!(Arc::strong_count(&keep), 2, "create handle + keep");
+
+        let ticket = lock(&keep.state).queue_callback();
+        {
+            let mut state = lock(&keep.state);
+            state.cancel_generation = state.cancel_generation.wrapping_add(1);
+            state.queued = 0;
+        }
+        WORK_POOL.submit(Arc::clone(&keep), ticket);
+        assert!(
+            Arc::strong_count(&keep) >= 3,
+            "queue clone must outlive cancel accounting"
+        );
+
+        CloseThreadpoolWork(work);
+        assert!(keep.closed.load(Ordering::Acquire));
+        // Create handle is gone; only `keep` and possibly an in-flight queue clone remain.
+        let after_close = Arc::strong_count(&keep);
+        assert!(
+            after_close == 1 || after_close == 2,
+            "create ref must be dropped (count={after_close})"
+        );
+        assert_eq!(lock(&keep.state).queued, 0);
+        // Second close must not drop again while our keep Arc still owns the allocation.
+        CloseThreadpoolWork(work);
+        assert!(
+            Arc::strong_count(&keep) <= after_close,
+            "idempotent Close must not over-decrement"
+        );
+
+        // Wake a worker so the cancelled ticket is drained without invoking the fake callback.
+        let wake = CreateThreadpoolWork(0x10, 0x20, std::ptr::null());
+        {
+            let wake_arc = pool_arc(wake).expect("wake");
+            let stale = lock(&wake_arc.state).queue_callback();
+            {
+                let mut state = lock(&wake_arc.state);
+                state.cancel_generation = state.cancel_generation.wrapping_add(1);
+                state.queued = 0;
+            }
+            WORK_POOL.submit(wake_arc, stale);
+        }
+        CloseThreadpoolWork(wake);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&keep) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            Arc::strong_count(&keep),
+            1,
+            "cancelled queue entry must release its Arc without invoking"
+        );
+        assert_eq!(keep.callback, 0x10);
+        assert_eq!(keep.context, 0x20);
+    }
+
+    #[test]
+    fn poollife_submit_after_close_is_fail_closed() {
+        let work = CreateThreadpoolWork(0x10, 0x20, std::ptr::null());
+        let keep = pool_arc(work).expect("live");
+        CloseThreadpoolWork(work);
+        SubmitThreadpoolWork(work);
+        assert_eq!(lock(&keep.state).queued, 0);
+        assert_eq!(lock(&keep.state).running, 0);
+    }
 }
 
 #[cfg(test)]
