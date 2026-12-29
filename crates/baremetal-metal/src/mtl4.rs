@@ -90,6 +90,19 @@ type FeedbackTrampoline = unsafe extern "C" fn(*mut c_void, bool, f64, f64);
 
 static MTL4_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 static MTL4_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+/// Queue barriers whose producer included `STAGE_DISPATCH` and emitted `ResourceAlias`.
+static DISPATCH_ALIAS_QUEUE_BARRIERS: AtomicU64 = AtomicU64::new(0);
+
+/// How many compute-producer queue barriers used `Device | ResourceAlias` (test / diagnostics).
+#[cfg(test)]
+pub(crate) fn dispatch_alias_queue_barriers_for_test() -> u64 {
+    DISPATCH_ALIAS_QUEUE_BARRIERS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_dispatch_alias_queue_barriers_for_test() {
+    DISPATCH_ALIAS_QUEUE_BARRIERS.store(0, Ordering::Relaxed);
+}
 static MTL4_FALLBACK_REASONS: std::sync::Mutex<
     Option<std::collections::BTreeMap<&'static str, u64>>,
 > = std::sync::Mutex::new(None);
@@ -4021,6 +4034,16 @@ impl Mtl4Queue {
         alias_vis_masks().queue
     }
 
+    /// `Device | ResourceAlias` when `after` includes DISPATCH (heap/BCn Texture L1); else `queue_barrier_vis()`.
+    #[inline]
+    pub(crate) fn queue_barrier_vis_for_after(after_queue_stages: u64) -> u64 {
+        if after_queue_stages & STAGE_DISPATCH != 0 {
+            Self::ALIASING_BARRIER_VIS
+        } else {
+            Self::queue_barrier_vis()
+        }
+    }
+
     /// Aliasing visibility mask (`Device | ResourceAlias`) for aliased heap VA transitions,
     /// Texture-L1 flushes, overlapping CPU-visible blits, and cross-encoder/CB barriers.
     pub(crate) const ALIASING_BARRIER_VIS: u64 = DEVICE_ALIAS_VIS;
@@ -4037,13 +4060,14 @@ impl Mtl4Queue {
         after_queue_stages: u64,
         before_stages: u64,
     ) {
+        let vis = Self::queue_barrier_vis_for_after(after_queue_stages);
+        if vis & (MTL4VisibilityOptions::ResourceAlias.0 as u64) != 0
+            && after_queue_stages & STAGE_DISPATCH != 0
+        {
+            DISPATCH_ALIAS_QUEUE_BARRIERS.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe {
-            bm_mtl4_enc_queue_barrier(
-                enc,
-                after_queue_stages,
-                before_stages,
-                Self::queue_barrier_vis(),
-            );
+            bm_mtl4_enc_queue_barrier(enc, after_queue_stages, before_stages, vis);
         }
     }
 
@@ -7326,6 +7350,70 @@ mod tests {
         assert_eq!(
             Mtl4Queue::compute_barrier_visibility(true),
             Mtl4Queue::ALIASING_BARRIER_VIS
+        );
+    }
+
+    /// Compute-producer queue barriers keep ResourceAlias; render-only pairs stay Device-only.
+    #[test]
+    fn mtl4_dispatch_producer_queue_barrier_keeps_resource_alias_render_only_stays_device() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_mtl4_alias_visibility_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        set_mtl4_alias_visibility_for_test(Some(false));
+        clear_dispatch_alias_queue_barriers_for_test();
+
+        // Reader-after-writer: prior compute (DISPATCH) → render/compute consumer.
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis_for_after(STAGE_DISPATCH),
+            DEVICE_ALIAS_VIS,
+            "compute-written textures need ResourceAlias across encoders"
+        );
+        let _ = dispatch_alias_queue_barriers_for_test();
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis_for_after(STAGE_ALL_UNIFIED),
+            DEVICE_ALIAS_VIS,
+            "DISPATCH|BLIT producers keep ResourceAlias"
+        );
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis_for_after(STAGE_ALL_UNIFIED_RENDER),
+            DEVICE_ALIAS_VIS,
+            "any after-mask carrying DISPATCH keeps ResourceAlias"
+        );
+
+        // Independent render-only / blit-only producers: not over-synchronised.
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis_for_after(STAGE_FRAGMENT),
+            DEVICE_ONLY_VIS,
+            "fragment-only producer stays Device-only"
+        );
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis_for_after(STAGE_RENDER_ALL),
+            DEVICE_ONLY_VIS,
+            "render-only producer stays Device-only"
+        );
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis_for_after(STAGE_BLIT),
+            DEVICE_ONLY_VIS,
+            "blit-only producer stays Device-only (texture blits set pending_aliasing)"
+        );
+
+        let alias_bit = MTL4VisibilityOptions::ResourceAlias.0 as u64;
+        assert_ne!(
+            Mtl4Queue::queue_barrier_vis_for_after(STAGE_DISPATCH) & alias_bit,
+            0
+        );
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis_for_after(STAGE_FRAGMENT) & alias_bit,
+            0
+        );
+        // Revert guard: Device-only for non-DISPATCH must match today's queue_barrier_vis.
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis_for_after(STAGE_FRAGMENT),
+            Mtl4Queue::queue_barrier_vis()
         );
     }
 
