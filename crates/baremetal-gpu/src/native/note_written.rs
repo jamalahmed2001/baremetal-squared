@@ -2,7 +2,8 @@ use super::super::command_verify::PrepMode;
 use super::*;
 use crate::descriptor::{self, View};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Matches `baremetal_recomp::marks` (view-heap store Marks contract).
 pub(super) const MARKS_SLOT_BYTES: u64 = 32;
@@ -10,6 +11,130 @@ pub(super) const MARKS_CHUNK_SLOTS: u32 = 1024;
 pub(super) const MARKS_MAX_SLOTS: u32 = 1_048_576;
 const MARKS_SLOT_WORDS: usize = (MARKS_MAX_SLOTS as usize) / 64;
 const MARKS_CHUNK_WORDS: usize = (MARKS_MAX_SLOTS as usize / MARKS_CHUNK_SLOTS as usize) / 64;
+
+/// Process-owned Marks the lift's `baremetal_marks_note_store` weak-imports into.
+/// Severed hop this revives: the host never exported `baremetal_marks_note`, so notes died at the stub.
+static LIVE_MARKS: Mutex<Option<Box<ViewHeapMarks>>> = Mutex::new(None);
+static NOTES_EMITTED: AtomicU64 = AtomicU64::new(0);
+static SHADOW_AGREE: AtomicU64 = AtomicU64::new(0);
+static SHADOW_MISMATCH: AtomicU64 = AtomicU64::new(0);
+static SCANS_SAVED: AtomicU64 = AtomicU64::new(0);
+static MARKS_RUN_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Keep the C ABI symbol out of dead_strip so the lift's weak import can resolve it.
+#[used]
+static KEEP_BAREMETAL_MARKS_NOTE: unsafe extern "C" fn(u64) -> i32 = baremetal_marks_note;
+
+/// Bind the live view heap the lift notes will mark. Fail closed until called (0 notes).
+pub(super) fn install_view_heap(heap_first_byte: u64, heap_len_bytes: u64) -> bool {
+    if heap_len_bytes == 0 || heap_len_bytes % MARKS_SLOT_BYTES != 0 {
+        return false;
+    }
+    let mut g = LIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(Box::new(ViewHeapMarks::new(heap_first_byte, heap_len_bytes)));
+    true
+}
+
+/// Drop the live Marks install (tests / heap release). Next notes fail closed until re-install.
+pub(super) fn clear_view_heap_install() {
+    let mut g = LIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    *g = None;
+}
+
+/// Snapshot of emission/verify counters (notes emitted, shadow agree/mismatch, scans saved).
+pub(super) fn marks_counters() -> (u64, u64, u64, u64) {
+    (
+        NOTES_EMITTED.load(Relaxed),
+        SHADOW_AGREE.load(Relaxed),
+        SHADOW_MISMATCH.load(Relaxed),
+        SCANS_SAVED.load(Relaxed),
+    )
+}
+
+fn log_marks_run_once() {
+    if MARKS_RUN_LOGGED.swap(true, Relaxed) {
+        return;
+    }
+    let (notes, agree, mismatch, saved) = marks_counters();
+    tracing::info!(
+        notes_emitted = notes,
+        shadow_agree = agree,
+        shadow_mismatch = mismatch,
+        scans_saved = saved,
+        "marks: emission→consume counters (one line per run)"
+    );
+}
+
+/// Lift → host note entry. Heap bounds come from [`install_view_heap`], not the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn baremetal_marks_note(dest: u64) -> i32 {
+    let mut g = LIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(marks) = g.as_mut() else {
+        return 0;
+    };
+    let heap = marks.heap_first_byte;
+    let len = marks.heap_len_bytes;
+    if note_store_inner(marks, heap, len, dest) {
+        NOTES_EMITTED.fetch_add(1, Relaxed);
+        1
+    } else {
+        0
+    }
+}
+
+/// Consume dirty slots from the live emission bitmap (MarksSubmission skip path).
+/// `None` → not installed / wrong heap (caller keeps the full scan).
+pub(super) fn take_live_dirty_slots(
+    heap_first_byte: u64,
+    heap_len_bytes: u64,
+    span: Range<usize>,
+) -> Option<Vec<usize>> {
+    let mut g = LIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    let marks = g.as_mut()?;
+    decode_for_heap(marks, heap_first_byte, heap_len_bytes)?;
+    let mut out = Vec::new();
+    for slot in span {
+        let s = slot as u32;
+        if marks.slot_dirty(s) {
+            out.push(slot);
+            marks.clear_slot(s);
+        }
+    }
+    if !out.is_empty() {
+        SCANS_SAVED.fetch_add(1, Relaxed);
+    }
+    log_marks_run_once();
+    Some(out)
+}
+
+/// Read-only consume of live dirty slots (shadow verify path).
+pub(super) fn consume_live_dirty_slots(
+    heap_first_byte: u64,
+    heap_len_bytes: u64,
+    span: Range<usize>,
+) -> Option<Vec<usize>> {
+    let g = LIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    let marks = g.as_ref()?;
+    consume_dirty_slots(marks, heap_first_byte, heap_len_bytes, span)
+}
+
+/// Shadow-verify live Marks against a full-scan dirty set; bumps agree/mismatch counters.
+pub(super) fn shadow_verify_live(
+    heap_first_byte: u64,
+    heap_len_bytes: u64,
+    scan_dirty: &[u32],
+) -> Result<MarksVerifyReport, String> {
+    let g = LIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(marks) = g.as_ref() else {
+        return Err("MARKS SHADOW-VERIFY: no live Marks; full scan kept".into());
+    };
+    let Some(marks) = decode_for_heap(marks, heap_first_byte, heap_len_bytes) else {
+        return Err("MARKS SHADOW-VERIFY: live Marks undecodable for heap; full scan kept".into());
+    };
+    let r = shadow_verify_gate(marks, scan_dirty);
+    log_marks_run_once();
+    r
+}
 
 /// `#[repr(C)]` Marks the store stub writes; layout must stay aligned with recomp.
 #[repr(C)]
@@ -66,6 +191,29 @@ impl ViewHeapMarks {
 
 /// Store+mark stub effect (allocation-free). False → fall back to the full scan.
 pub(super) fn note_store(
+    marks: &mut ViewHeapMarks,
+    heap_first_byte: u64,
+    heap_len_bytes: u64,
+    dest: u64,
+) -> bool {
+    let ok = note_store_inner(marks, heap_first_byte, heap_len_bytes, dest);
+    // Host Rust path: keep LIVE in sync so lift notes and host notes share one bitmap.
+    if ok {
+        let mut g = LIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_new = g.as_ref().is_none_or(|m| {
+            m.heap_first_byte != heap_first_byte || m.heap_len_bytes != heap_len_bytes
+        });
+        if needs_new {
+            *g = Some(Box::new(ViewHeapMarks::new(heap_first_byte, heap_len_bytes)));
+        }
+        if let Some(live) = g.as_mut() {
+            let _ = note_store_inner(live, heap_first_byte, heap_len_bytes, dest);
+        }
+    }
+    ok
+}
+
+fn note_store_inner(
     marks: &mut ViewHeapMarks,
     heap_first_byte: u64,
     heap_len_bytes: u64,
@@ -152,8 +300,10 @@ pub(super) fn shadow_verify_gate(
 ) -> Result<MarksVerifyReport, String> {
     let report = verify_marks(marks, scan_dirty);
     if report.agree() {
+        SHADOW_AGREE.fetch_add(1, Relaxed);
         return Ok(report);
     }
+    SHADOW_MISMATCH.fetch_add(1, Relaxed);
     Err(format!(
         "MARKS SHADOW-VERIFY MISMATCH: missed={} invented={} (full scan kept; Marks not trusted this frame)",
         report.missed, report.invented
@@ -187,16 +337,58 @@ pub(super) fn take_dirty_slots(
     heap_len_bytes: u64,
     span: Range<usize>,
 ) -> Option<Vec<usize>> {
+    // Lift notes land in LIVE; fold them into the host Marks before consuming.
+    merge_live_bits_into(marks, heap_first_byte, heap_len_bytes);
     decode_for_heap(marks, heap_first_byte, heap_len_bytes)?;
     let mut out = Vec::new();
-    for slot in span {
+    for slot in span.clone() {
         let s = slot as u32;
         if marks.slot_dirty(s) {
             out.push(slot);
             marks.clear_slot(s);
         }
     }
+    // Clear the same bits on LIVE so the next skip does not re-emit them.
+    if let Ok(mut g) = LIVE_MARKS.lock() {
+        if let Some(live) = g.as_mut() {
+            if decode_for_heap(live, heap_first_byte, heap_len_bytes).is_some() {
+                for &slot in &out {
+                    live.clear_slot(slot as u32);
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        SCANS_SAVED.fetch_add(1, Relaxed);
+        log_marks_run_once();
+    }
     Some(out)
+}
+
+fn merge_live_bits_into(marks: &mut ViewHeapMarks, heap_first_byte: u64, heap_len_bytes: u64) {
+    let g = LIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(live) = g.as_ref() else {
+        return;
+    };
+    if decode_for_heap(live, heap_first_byte, heap_len_bytes).is_none() {
+        return;
+    }
+    if marks.heap_len_bytes == 0 {
+        marks.heap_first_byte = heap_first_byte;
+        marks.heap_len_bytes = heap_len_bytes;
+    }
+    if decode_for_heap(marks, heap_first_byte, heap_len_bytes).is_none() {
+        return;
+    }
+    let n = marks.slot_count();
+    let words = (n as usize).div_ceil(64).min(MARKS_SLOT_WORDS);
+    for w in 0..words {
+        marks.slots[w] |= live.slots[w];
+    }
+    let chunks = (n.div_ceil(MARKS_CHUNK_SLOTS) as usize).div_ceil(64).min(MARKS_CHUNK_WORDS);
+    for w in 0..chunks {
+        marks.chunks[w] |= live.chunks[w];
+    }
 }
 
 /// Clear Marks bits for `span` after an active-mode shadow verify (streak / cool-off).
@@ -710,5 +902,75 @@ mod tests {
         assert_ne!(marks_mode_from_value(Some("1")), MarksMode::Active);
         assert_ne!(marks_mode_from_value(Some("verify")), MarksMode::Active);
         assert_eq!(marks_mode_from_value(Some("active")), MarksMode::Active);
+    }
+
+    /// Emission ABI → live bitmap → MarksSubmission consume (fails if C ABI severed).
+    #[test]
+    fn marks_revival_emission_reaches_consume() {
+        clear_view_heap_install();
+        let before = marks_counters().0;
+
+        // Fail closed: no install → emission is a no-op.
+        assert_eq!(unsafe { baremetal_marks_note(0x4000_0000) }, 0);
+        assert_eq!(marks_counters().0, before);
+
+        let heap = 0x4000_0000u64;
+        let len = 64 * MARKS_SLOT_BYTES;
+        assert!(install_view_heap(heap, len));
+
+        // Drive the real lift entry (not note_store / not take_dirty_slots on a local Marks).
+        let d2 = heap + 2 * MARKS_SLOT_BYTES;
+        let d7 = heap + 7 * MARKS_SLOT_BYTES;
+        assert_eq!(unsafe { baremetal_marks_note(d2) }, 1);
+        assert_eq!(unsafe { baremetal_marks_note(d7) }, 1);
+        assert!(marks_counters().0 >= before + 2);
+
+        // Default gate stays ScanOnly until shadow agrees N times under active.
+        assert_eq!(
+            marks_submission(MarksMode::Off, &MarksSkipState::default()),
+            MarksSubmission::ScanOnly
+        );
+
+        let consumed = consume_live_dirty_slots(heap, len, 0..16).expect("live marks");
+        assert_eq!(consumed, vec![2usize, 7]);
+
+        // Shadow agree then active skip consumes via the emission bitmap.
+        assert!(shadow_verify_live(heap, len, &[2, 7]).is_ok());
+        let mut st = MarksSkipState::default();
+        for _ in 0..MARKS_SKIP_AGREE_N {
+            st.on_agree();
+        }
+        assert_eq!(marks_submission(MarksMode::Active, &st), MarksSubmission::MarksSkip);
+        let taken = take_live_dirty_slots(heap, len, 0..16).expect("skip consume");
+        assert_eq!(taken, vec![2usize, 7]);
+        assert!(marks_counters().3 >= 1, "scans_saved must bump on skip consume");
+
+        clear_view_heap_install();
+    }
+
+    #[test]
+    fn marks_revival_uninstalled_note_is_noop() {
+        clear_view_heap_install();
+        let before = marks_counters();
+        assert_eq!(unsafe { baremetal_marks_note(0x5000_0020) }, 0);
+        assert!(take_live_dirty_slots(0x5000_0000, 64 * MARKS_SLOT_BYTES, 0..4).is_none());
+        assert_eq!(marks_counters().0, before.0);
+    }
+
+    /// `NativeHost::heap` install hook → emission ABI → consume (no direct install_view_heap).
+    #[test]
+    fn marks_revival_host_heap_install_enables_emission() {
+        clear_view_heap_install();
+        let h = NativeHost::new(Recording::default());
+        let mut slots = vec![[0u32; 8]; 64];
+        let start = slots.as_mut_ptr() as u64;
+        let _heap = h.heap(HeapKind::Resource, start, 64).unwrap();
+        let len = 64 * MARKS_SLOT_BYTES;
+        let dest = start + 3 * MARKS_SLOT_BYTES;
+        assert_eq!(unsafe { baremetal_marks_note(dest) }, 1, "heap() must install LIVE");
+        let consumed = consume_live_dirty_slots(start, len, 0..64).expect("notes after heap install");
+        assert_eq!(consumed, vec![3usize]);
+        clear_view_heap_install();
+        drop(slots);
     }
 }
