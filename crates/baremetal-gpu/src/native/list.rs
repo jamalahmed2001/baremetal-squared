@@ -4499,8 +4499,10 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// `DiscardResource(resource, NULL)`: next render-pass attachment load of `tex` may use
     /// `MTLLoadAction::DontCare` when `BAREMETAL_DISCARD_DONTCARE=1` and no intervening write occurs.
+    /// Also notes an aliasing boundary: discarded tiles are unwritten until covered again (dkCut).
     pub fn discard_resource(&mut self, tex: &Rc<B::Texture>) {
         self.discard_marks.push((self.cmds.len(), tex.clone()));
+        self.note_aliasing_barrier();
     }
 
     /// Record a title aliasing/discard barrier at the current command boundary so the Metal compute
@@ -4510,6 +4512,17 @@ impl<B: GraphicsBackend> NativeList<B> {
         if self.aliasing_barriers.last().copied() != Some(at) {
             self.aliasing_barriers.push(at);
         }
+    }
+
+    /// Row-major unwritten tiles from a coverage mask (`false` = never written → dkCut block).
+    pub fn unwritten_tile_coords(written: &[bool], tiles_per_row: usize) -> Vec<(usize, usize)> {
+        assert!(tiles_per_row > 0);
+        written
+            .iter()
+            .enumerate()
+            .filter(|&(_, w)| !*w)
+            .map(|(i, _)| (i % tiles_per_row, i / tiles_per_row))
+            .collect()
     }
 
     /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the
@@ -6821,5 +6834,38 @@ mod title_view_cost {
         assert_eq!(l.state.draw.blend_factor, [0.25, 0.5, 0.75, 1.0], "cut keeps live state");
         l.reset();
         assert_eq!(l.state.draw.blend_factor, [1.0; 4], "reset restores D3D12 default ones");
+    }
+
+    #[test]
+    fn discard_notes_aliasing_and_unwritten_tile_coords_report_holes() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::NativeList;
+        use std::rc::Rc;
+
+        let mut l = NativeList::<Recording>::default();
+        let tex = Rc::new(0usize);
+        assert!(l.aliasing_barriers.is_empty());
+        l.discard_resource(&tex);
+        assert_eq!(l.discard_marks.len(), 1);
+        assert_eq!(
+            l.aliasing_barriers,
+            vec![0],
+            "discard must note aliasing so heap-placed tiles fail closed"
+        );
+        l.note_aliasing_barrier();
+        assert_eq!(l.aliasing_barriers, vec![0], "same cmd index stays idempotent");
+
+        let mut cover = vec![true; 16];
+        cover[5] = false;
+        cover[10] = false;
+        assert_eq!(
+            NativeList::<Recording>::unwritten_tile_coords(&cover, 4),
+            vec![(1, 1), (2, 2)],
+            "dkCut holes must report tile coordinates"
+        );
+        assert!(
+            NativeList::<Recording>::unwritten_tile_coords(&[true; 4], 2).is_empty(),
+            "fully written coverage must report no unwritten tiles"
+        );
     }
 }
