@@ -149,6 +149,31 @@ impl<'a> Image<'a> {
         Ok(out)
     }
 
+    /// The `.pdata` `RUNTIME_FUNCTION` covering `rva`, same binary search the loader's
+    /// `RtlLookupFunctionEntry` uses on the mapped table. `None` when no entry holds it.
+    pub fn function_at(&self, rva: u32) -> Result<Option<Func>> {
+        let funcs = self.functions()?;
+        let mut lo = 0;
+        let mut hi = funcs.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let f = funcs[mid];
+            if rva < f.begin {
+                hi = mid;
+            } else if rva >= f.end {
+                lo = mid + 1;
+            } else {
+                return Ok(Some(f));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lifted C name for a guest RVA (`f_<hex>`), matching `lift::name`.
+    pub fn lifted_name(rva: u32) -> String {
+        format!("f_{rva:x}")
+    }
+
     /// The parent `RUNTIME_FUNCTION` a chained entry continues (UNWIND_INFO ends with the parent's
     /// 12-byte entry when CHAININFO is set); returns the parent's begin RVA.
     pub fn chain_parent(&self, f: &Func) -> Option<u32> {
@@ -517,7 +542,7 @@ fn read_varint(b: &[u8]) -> Option<(u32, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_varint;
+    use super::{Func, Image, read_varint};
 
     #[test]
     fn fh4_integers_decode_in_every_length() {
@@ -533,5 +558,84 @@ mod tests {
         assert_eq!(read_varint(&[0x0F, 0x78, 0x56, 0x34, 0x12]), Some((0x1234_5678, 5)));
         // a truncated one is nothing
         assert_eq!(read_varint(&[0x15]), None);
+    }
+
+    /// PE32+ with `.text` and a two-entry `.pdata` covering [0x1000,0x1020) and [0x1100,0x1140).
+    fn pe_with_pdata() -> Vec<u8> {
+        let text_rva = 0x1000u32;
+        let pdata_rva = 0x2000u32;
+        let text = [0xc3u8; 0x200];
+        let raw_off = 0x400u32;
+        let text_raw = 0x200u32;
+        let pdata_raw_off = raw_off + text_raw;
+        let pdata_raw = 0x200u32;
+        let mut d = vec![0u8; (pdata_raw_off + pdata_raw) as usize];
+        d[0..2].copy_from_slice(b"MZ");
+        d[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        d[0x80..0x84].copy_from_slice(b"PE\0\0");
+        d[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        d[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
+        d[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        d[0x96..0x98].copy_from_slice(&0x22u16.to_le_bytes());
+        let opt = 0x98;
+        d[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        d[opt + 16..opt + 20].copy_from_slice(&text_raw.to_le_bytes());
+        d[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        d[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        d[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        d[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes());
+        d[opt + 60..opt + 64].copy_from_slice(&raw_off.to_le_bytes());
+        d[opt + 92..opt + 94].copy_from_slice(&0x3u16.to_le_bytes());
+        d[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        // EXCEPTION directory (index 3).
+        let dd = opt + 112;
+        d[dd + 3 * 8..dd + 3 * 8 + 4].copy_from_slice(&pdata_rva.to_le_bytes());
+        d[dd + 3 * 8 + 4..dd + 3 * 8 + 8].copy_from_slice(&24u32.to_le_bytes());
+        let sec = opt + 240;
+        d[sec..sec + 5].copy_from_slice(b".text");
+        d[sec + 8..sec + 12].copy_from_slice(&text_raw.to_le_bytes());
+        d[sec + 12..sec + 16].copy_from_slice(&text_rva.to_le_bytes());
+        d[sec + 16..sec + 20].copy_from_slice(&text_raw.to_le_bytes());
+        d[sec + 20..sec + 24].copy_from_slice(&raw_off.to_le_bytes());
+        d[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        let sec2 = sec + 40;
+        d[sec2..sec2 + 6].copy_from_slice(b".pdata");
+        d[sec2 + 8..sec2 + 12].copy_from_slice(&pdata_raw.to_le_bytes());
+        d[sec2 + 12..sec2 + 16].copy_from_slice(&pdata_rva.to_le_bytes());
+        d[sec2 + 16..sec2 + 20].copy_from_slice(&pdata_raw.to_le_bytes());
+        d[sec2 + 20..sec2 + 24].copy_from_slice(&pdata_raw_off.to_le_bytes());
+        d[sec2 + 36..sec2 + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        d[raw_off as usize..raw_off as usize + text.len()].copy_from_slice(&text);
+        let entries = [(0x1000u32, 0x1020u32, 0u32), (0x1100, 0x1140, 0)];
+        for (i, &(b, e, u)) in entries.iter().enumerate() {
+            let at = pdata_raw_off as usize + i * 12;
+            d[at..at + 4].copy_from_slice(&b.to_le_bytes());
+            d[at + 4..at + 8].copy_from_slice(&e.to_le_bytes());
+            d[at + 8..at + 12].copy_from_slice(&u.to_le_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn function_at_matches_pdata_extent_and_lifted_name() {
+        let pe = pe_with_pdata();
+        let img = Image::parse(&pe).unwrap();
+        let hit = img.function_at(0x1010).unwrap().expect("inside first");
+        assert_eq!(
+            hit,
+            Func {
+                begin: 0x1000,
+                end: 0x1020,
+                unwind: 0,
+                chained: false
+            }
+        );
+        assert_eq!(Image::lifted_name(hit.begin), "f_1000");
+        let mid = img.function_at(0x1100).unwrap().expect("at second start");
+        assert_eq!(mid.begin, 0x1100);
+        assert_eq!(mid.end, 0x1140);
+        assert!(img.function_at(0x1020).unwrap().is_none());
+        assert!(img.function_at(0x10ff).unwrap().is_none());
+        assert!(img.function_at(0x1140).unwrap().is_none());
     }
 }
