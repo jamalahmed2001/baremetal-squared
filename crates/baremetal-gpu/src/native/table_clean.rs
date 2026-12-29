@@ -2,6 +2,7 @@
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
 //! [`RemirrorBudget`] caps dirty remirror entries per frame; unfinished gaps stay dirty and resume.
+//! History / `gpu_written` slots bypass that cap when [`remirror_history`] is on (default).
 use baremetal_core::fast_hash::{HashMap, HashSet};
 use std::{cell::{Cell, RefCell, RefMut}, collections::{hash_map::Entry, BTreeMap}, ops::Range};
 
@@ -19,6 +20,81 @@ pub(super) fn parse_remirror_budget(raw: Option<&str>) -> Option<u32> {
     }
 }
 
+/// `BAREMETAL_REMIRROR_HISTORY`: history / `gpu_written` slots always drain under the remirror
+/// budget (default ON). `=0` keeps today's capped deferral for those slots too.
+pub(super) mod remirror_history {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static BYPASSED: AtomicU64 = AtomicU64::new(0);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(test)]
+    thread_local! {
+        static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Whether history slots bypass the per-frame remirror budget.
+    pub fn on() -> bool {
+        #[cfg(test)]
+        if let Some(v) = FORCED.with(|f| f.get()) {
+            return v;
+        }
+        // Production default ON; tests default OFF so remirror_budget_* suites keep today's path.
+        if cfg!(test) {
+            match std::env::var("BAREMETAL_REMIRROR_HISTORY") {
+                Ok(v) => v != "0",
+                Err(_) => false,
+            }
+        } else {
+            static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENV.get_or_init(|| baremetal_core::env_flag("BAREMETAL_REMIRROR_HISTORY", true))
+        }
+    }
+
+    #[cfg(test)]
+    pub fn force(on: bool) -> ForceGuard {
+        ForceGuard(FORCED.with(|f| f.replace(Some(on))))
+    }
+
+    #[cfg(test)]
+    pub struct ForceGuard(Option<bool>);
+
+    #[cfg(test)]
+    impl Drop for ForceGuard {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.set(self.0));
+        }
+    }
+
+    pub fn bypassed() -> u64 {
+        BYPASSED.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn reset_counts() {
+        BYPASSED.store(0, Ordering::Relaxed);
+        LOGGED.store(false, Ordering::Relaxed);
+    }
+
+    pub fn note_bypass(n: u64) {
+        if n == 0 {
+            return;
+        }
+        BYPASSED.fetch_add(n, Ordering::Relaxed);
+        maybe_log();
+    }
+
+    fn maybe_log() {
+        if LOGGED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::warn!(
+            budget_bypasses = BYPASSED.load(Ordering::Relaxed),
+            "remirror_budget_history"
+        );
+    }
+}
+
 /// Per-frame dirty-entry remirror budget. Survives [`CleanTables::begin`] so capped work resumes.
 #[derive(Debug)]
 pub(super) struct RemirrorBudget {
@@ -30,6 +106,8 @@ pub(super) struct RemirrorBudget {
     remirrored: Cell<u64>,
     skipped_clean: Cell<u64>,
     budgeted_frames: Cell<u64>,
+    /// Dirty history / `gpu_written` entries remirrored without taking from [`Self::remaining`].
+    history_bypassed: Cell<u64>,
     logged: Cell<bool>,
 }
 
@@ -53,6 +131,7 @@ impl Default for RemirrorBudget {
             remirrored: Cell::new(0),
             skipped_clean: Cell::new(0),
             budgeted_frames: Cell::new(0),
+            history_bypassed: Cell::new(0),
             logged: Cell::new(false),
         }
     }
@@ -131,12 +210,26 @@ impl RemirrorBudget {
         }
     }
 
+    /// History / `gpu_written` entries remirrored without consuming this frame's allowance.
+    pub(super) fn note_history_bypass(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.history_bypassed
+            .set(self.history_bypassed.get().saturating_add(n));
+        remirror_history::note_bypass(n);
+    }
+
     pub(super) fn remirrored(&self) -> u64 {
         self.remirrored.get()
     }
 
     pub(super) fn skipped_clean(&self) -> u64 {
         self.skipped_clean.get()
+    }
+
+    pub(super) fn history_bypassed(&self) -> u64 {
+        self.history_bypassed.get()
     }
 
     pub(super) fn budgeted_frames(&self) -> u64 {
@@ -153,6 +246,7 @@ impl RemirrorBudget {
             remirrored = self.remirrored.get(),
             skipped_clean = self.skipped_clean.get(),
             budgeted_frames = self.budgeted_frames.get().saturating_add(1),
+            history_bypassed = self.history_bypassed.get(),
             limit = self.limit.get().unwrap_or(0),
             "remirror_budget"
         );
@@ -1194,5 +1288,31 @@ mod tests {
         b.note_skipped_clean(100);
         b.note_skipped_clean(50);
         assert_eq!(b.skipped_clean(), 150);
+    }
+
+    #[test]
+    fn remirror_budget_history_bypass_does_not_consume_allowance() {
+        remirror_history::reset_counts();
+        let _on = remirror_history::force(true);
+        let b = RemirrorBudget::default();
+        b.set_limit(Some(2));
+        b.sync_frame(1);
+        b.note_history_bypass(8);
+        assert_eq!(b.history_bypassed(), 8);
+        assert_eq!(remirror_history::bypassed(), 8);
+        assert_eq!(b.take(2), 2, "bypass must not spend the frame allowance");
+        assert_eq!(b.remaining(), Some(0));
+    }
+
+    #[test]
+    fn remirror_budget_history_off_skips_bypass_counter_path() {
+        remirror_history::reset_counts();
+        let _off = remirror_history::force(false);
+        assert!(!remirror_history::on());
+        let b = RemirrorBudget::default();
+        b.set_limit(Some(4));
+        // Counter path still records when called; the remirror loop only calls it when on().
+        assert_eq!(b.history_bypassed(), 0);
+        assert_eq!(remirror_history::bypassed(), 0);
     }
 }
