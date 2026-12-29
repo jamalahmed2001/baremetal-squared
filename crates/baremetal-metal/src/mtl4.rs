@@ -263,7 +263,8 @@ pub(crate) fn metal_concurrent_run_applies(active_len: usize) -> bool {
     min > 0 && active_len >= min
 }
 
-/// Times a long concurrent-run kept today's barrier because independence was unproven (SPECKLE fail-closed).
+/// Times a long concurrent-run kept today's barrier because independence was unproven
+/// (per-pixel SPECKLE fail-closed: UAV write not proven ordered before a sample).
 static CONCURRENT_RUN_UNPROVEN_KEPT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
@@ -271,7 +272,13 @@ pub(crate) fn concurrent_run_unproven_kept_for_test() -> u64 {
     CONCURRENT_RUN_UNPROVEN_KEPT.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn clear_concurrent_run_unproven_kept_for_test() {
+    CONCURRENT_RUN_UNPROVEN_KEPT.store(0, Ordering::Relaxed);
+}
+
 /// Fail closed: barrier unless concurrent-run applies and independence is proven.
+/// Unproven texture independence must keep today's barrier (ordered sample); proven drops it.
 #[inline]
 pub(crate) fn metal_concurrent_run_needs_barrier(
     active_len: usize,
@@ -7353,14 +7360,20 @@ mod tests {
         set_metal_concurrent_run_for_test(Some(128));
         assert!(!metal_concurrent_run_applies(127), "short runs stay today's ordering");
         assert!(metal_concurrent_run_applies(128), ">=128 matches WinMac CONCURRENT_RUN");
+        clear_concurrent_run_unproven_kept_for_test();
         assert!(
             !metal_concurrent_run_needs_barrier(128, true),
-            "proven-independent long run drops barrier"
+            "proven-independent long run drops barrier (ordered same-mip path)"
+        );
+        assert_eq!(
+            concurrent_run_unproven_kept_for_test(),
+            0,
+            "ordered / proven-independent sample must not count as unordered"
         );
         let unproven_before = concurrent_run_unproven_kept_for_test();
         assert!(
             metal_concurrent_run_needs_barrier(128, false),
-            "unproven independence fail-closes to today's barrier"
+            "unproven independence fail-closes to today's barrier (unordered sample)"
         );
         assert!(
             concurrent_run_unproven_kept_for_test() > unproven_before,
