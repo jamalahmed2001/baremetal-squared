@@ -870,6 +870,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     wanted: RefCell<Vec<usize>>,
     /// Shown heap textures a sample-ready check queued for the pre-commit upload round.
     sample_uploads: RefCell<Vec<usize>>,
+    /// Keys with host mip content not ready for the live pool gen (remirror mip gate).
+    sample_content_unready: RefCell<CacheSet<usize>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
     unordered: RefCell<CacheSet<usize>>,
@@ -2506,6 +2508,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             covered: Default::default(),
             wanted: Default::default(),
             sample_uploads: Default::default(),
+            sample_content_unready: Default::default(),
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
@@ -5478,6 +5481,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         std::mem::take(&mut self.sample_uploads.borrow_mut())
     }
 
+    /// Mark title texture `key` as lacking host mip content for the live pool generation.
+    pub(crate) fn note_sample_content_unready(&self, key: usize) {
+        self.sample_content_unready.borrow_mut().insert(key);
+    }
+
+    /// Clear the unready mark after host mips for `key` were uploaded.
+    pub(crate) fn clear_sample_content_unready(&self, key: usize) {
+        self.sample_content_unready.borrow_mut().remove(&key);
+    }
+
+    /// Whether `key` still lacks host mip content (tests / remirror mip gate).
+    pub(crate) fn sample_content_unready(&self, key: usize) -> bool {
+        self.sample_content_unready.borrow().contains(&key)
+    }
+
     /// Consult [`NativeHeap::sample_entry_ready`] and force a mirror or queue an upload.
     #[cfg(target_os = "macos")]
     pub(crate) fn ensure_sample_entry_ready(
@@ -5491,7 +5509,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         match heap.sample_entry_ready(index, live_pool_gen) {
-            Ok(()) => {}
+            Ok(()) => {
+                // Heap-Ok but mip content unready (refresh cleared uploaded_mips): fail closed.
+                if let Some(key) = heap.shows_at(index)
+                    && self.sample_content_unready(key)
+                {
+                    self.queue_sample_upload(key);
+                    self.mirror_index(heap, index);
+                    super::textures::sample_ready::note_mip(key, 0, stage, "upload");
+                }
+            }
             Err(super::textures::SampleContentStage::Alias) => {
                 self.mirror_index(heap, index);
                 super::textures::sample_ready::note_forced_mirror(index, live_pool_gen, stage);
@@ -5555,6 +5582,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             let tiled = super::textures::read_memory(info.memory, info.size.min(1 << 26));
             let _ = super::textures::upload(&self.backend, tex, &info, &tiled);
+            self.clear_sample_content_unready(key);
         }
         baremetal_metal::gfx::upload_rounds::done(round);
     }
@@ -21875,6 +21903,80 @@ mod tests {
             heap.pending_mirror.borrow().contains_key(&0),
             "switch off must not force pending mirrors"
         );
+        let _ = slots;
+    }
+
+    /// present_1600 slip: shown+mirrored is heap-Ok while mip content was cleared; remirror must
+    /// still queue Upload (sample_entry_ready alone does not).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn magenta_slab_remirror_forces_upload_when_mirrored_content_unready() {
+        use crate::native::textures::sample_ready;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let slots = [[0u32; 8]; 4];
+        let start = slots.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let live = h.memory.generation();
+        let key = 0xC0FFEE;
+        heap.shows(0, Some(key));
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], live, 0, false, false, false, Some((key, 1))),
+        );
+        assert!(
+            heap.sample_entry_ready(0, live).is_ok(),
+            "mirrored shown entry is heap-ready"
+        );
+        h.note_sample_content_unready(key);
+        let before = sample_ready::mip_upload_attached();
+        let _scope = h.clean_tables.begin(true);
+        let binding = Binding {
+            table_entries: vec![(0, 4)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+        assert!(
+            sample_ready::mip_upload_attached() > before,
+            "remirror must force Upload when mip content is unready under a heap-Ok bind"
+        );
+        assert!(
+            h.take_sample_uploads().contains(&key),
+            "unready key must join the pre-commit upload round"
+        );
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn magenta_slab_sample_ready_off_skips_unready_mip_gate() {
+        use crate::native::textures::sample_ready;
+
+        sample_ready::reset_counts();
+        let _off = sample_ready::force(false);
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let slots = [[0u32; 8]; 4];
+        let heap = h
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 4)
+            .unwrap();
+        let live = h.memory.generation();
+        let key = 0xBAD;
+        heap.shows(0, Some(key));
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], live, 0, false, false, false, Some((key, 1))),
+        );
+        h.note_sample_content_unready(key);
+        let _scope = h.clean_tables.begin(true);
+        let binding = Binding {
+            table_entries: vec![(0, 4)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+        assert_eq!(sample_ready::mip_upload_attached(), 0);
+        assert!(h.take_sample_uploads().is_empty());
         let _ = slots;
     }
 

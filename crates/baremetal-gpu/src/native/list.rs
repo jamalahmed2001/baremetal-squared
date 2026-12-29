@@ -7042,6 +7042,40 @@ mod title_view_cost {
         let _ = slots;
     }
 
+    /// present_1600: heap Ok while clear uploaded_mips is not — remirror must consult content.
+    #[test]
+    fn magenta_slab_heap_ready_still_reports_upload_when_mips_clear() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::host::MirrorStamp;
+        use crate::native::memory::PoolTable;
+        use crate::native::textures::SampleContentStage;
+        use crate::native::title::Title;
+        use baremetal_backend::resources::HeapKind;
+        use std::sync::Arc;
+
+        let t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(11));
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], 5, 0, false, false, false, Some((11, 1))),
+        );
+        assert!(
+            heap.sample_entry_ready(0, 5).is_ok(),
+            "heap path alone would let the slab sample"
+        );
+        assert_eq!(
+            heap.sample_entry_content_ready(0, 5, 0, 5, 0),
+            Err(SampleContentStage::Upload),
+            "content readiness must refuse the same bind"
+        );
+        let _ = slots;
+    }
+
     #[test]
     fn mip_lod_apply_honest_sampler_min_lod_shifts_dword() {
         use crate::native::textures::trimmed_lod;
