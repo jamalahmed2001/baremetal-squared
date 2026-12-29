@@ -1,12 +1,14 @@
 //! View-heap Marks: matcher, host-owned note stub, shadow verify, separate lift prep.
 //!
 //! # Lift ↔ host contract (one place)
-//! The host owns the single Marks (`ViewHeapMarks` in the GPU host) and exports
-//! `int baremetal_marks_note(uint64_t dest)` wrapping `note_view_heap_store` (heap
-//! bounds live on the host, not in the call). The lift calls that symbol via
-//! `-Wl,-undefined,dynamic_lookup`. There is no lift-local Marks. `marks_stub.c`
-//! defines `baremetal_marks_note_store` which weak-imports the host symbol and
-//! no-ops when it is absent (fail closed → shadow verify keeps the full scan).
+//! Chain: lift store sites → `baremetal_marks_note_store` (`marks_stub.c`) → host
+//! `baremetal_marks_note` (`note_written.rs`) → `ViewHeapMarks` → `MarksSubmission`.
+//! Severed hop (fixed in note_written): the host never exported `baremetal_marks_note`,
+//! so the stub's weak import no-oped (0 notes with or without the stub seeded).
+//! Heap bounds live on the host via `install_view_heap`, not in the call. Lift without
+//! marks stays fail-closed to the full scan. Operator re-lift:
+//! `prepare_marks_lift_dir(<src>/lift-1080p-rs67-m3pgo, <dst>/lift-1080p-rs67-m3pgo-marks)`
+//! then `tools/macos/lift-all.sh` (sees `marks_stub.c`, sets `BAREMETAL_MARKS_LIFT=1`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
