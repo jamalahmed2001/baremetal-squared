@@ -12,6 +12,9 @@ use crate::gfx::{Encoding, Texture};
 use crate::resources::{PresentBackend};
 use crate::present_defer::{Deferred, Delivery, Inbox, Request, Spares};
 pub use crate::present_interp::{dump_next_generated, generated_shown, set_movie_plane_active};
+#[path = "present_dump.rs"]
+pub mod present_dump;
+pub use present_dump::{present_dump_read_bgra, present_dump_target, PresentDumpTarget};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::msg_send;
@@ -86,6 +89,10 @@ pub fn set_window_hidden(hidden: bool) {
         tracing::info!(hidden, "present: the window's visibility changed");
     }
 }
+
+/// Present tests share the process-wide drawable worker / [`HIDDEN`] flag.
+#[cfg(test)]
+pub(crate) static PRESENTING_FOR_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Prefer the last complete present on screen over encoding a frame that dropped a put-off draw.
 const HOLD_PREVIOUS_ON_PUT_OFF: bool = true;
@@ -287,36 +294,11 @@ impl Surface {
         self.frames.get()
     }
 
-    /// The pixels of the last presented drawable (width, height, BGRA rows), read back from its
-    /// texture: complete once the GPU has drawn the frame (a fence signalled after the present).
-    /// HDR drawables return None; this diagnostic has no HDR-to-SDR tone mapper.
+    /// The pixels of the last presented drawable (width, height, BGRA rows). Private drawables
+    /// use a sync blit; HDR fails closed (`None`). Call only after the present's GPU work finished.
     pub fn read_last(&self) -> Option<(usize, usize, Vec<u8>)> {
         let t = self.last.borrow().clone()?;
-        // This diagnostic promises SDR BGRA8. HDR needs a tone-mapped readback,
-        // not packed 10-bit words misreported as 8-bit pixels.
-        if t.pixelFormat() != MTLPixelFormat::BGRA8Unorm {
-            return None;
-        }
-        let (w, h) = (t.width(), t.height());
-        let mut out = vec![0u8; w * h * 4];
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: MTLSize {
-                width: w,
-                height: h,
-                depth: 1,
-            },
-        };
-        // SAFETY: `out` holds `h` rows of `w * 4` bytes, the region's size.
-        unsafe {
-            t.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                std::ptr::NonNull::new(out.as_mut_ptr().cast())?,
-                w * 4,
-                region,
-                0,
-            )
-        };
-        Some((w, h, out))
+        present_dump_read_bgra(&t)
     }
 }
 
@@ -1749,7 +1731,7 @@ mod tests {
     }
 
     /// [`HIDDEN`] is the process's: the tests that present take turns.
-    static PRESENTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::PRESENTING_FOR_TEST as PRESENTING;
 
     #[test]
     fn put_off_hold_decision_fails_closed_without_a_prior_complete_frame() {

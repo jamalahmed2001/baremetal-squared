@@ -1,34 +1,19 @@
-//! `BAREMETAL_DUMP_PRESENTS=<dir>,<frame>[,<frame>...]`: the picture each listed present shows,
-//! saved as `<dir>/present_<frame>.ppm` (#59). Frames count presents from 1, as the `present=`
-//! field of the `frame targets` and `targets dumped of this frame` log lines does, so a dump can
-//! be asked for by frame number instead of by seconds (`BAREMETAL_DUMP_TARGETS`).
-//!
-//! The dump runs on the submit thread after that present's work went to the GPU: an internal
-//! host-only fence signal queued behind it on the presenting queue says when the GPU has finished,
-//! and only then is the captured host texture read, so the image is the finished frame. The wait
-//! holds back only the listed frames. Only the first plane of a present is saved (the title's own
-//! picture, not an overlay plane).
-//!
-//! Off, it costs one read of a value made once per run; the switch is read once.
+//! `BAREMETAL_DUMP_PRESENTS=<dir>,<frame>[,...]` → `present_<frame>.ppm` from the presented
+//! drawable after a host fence (#59). Title-plane readback is the black path; fail closed skips.
 
 use super::glue::with_title;
-use baremetal_backend::resources::{Format, ResourceBackend};
-use baremetal_metal::gfx::Texture;
+use baremetal_backend::resources::Format;
+use baremetal_metal::present::{present_dump_target, PresentDumpTarget};
 use std::collections::BTreeSet;
-use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// The folder and the frames of `BAREMETAL_DUMP_PRESENTS`.
 #[derive(Debug, PartialEq, Eq)]
 struct Asked {
     dir: String,
     frames: BTreeSet<u64>,
 }
 
-/// `<dir>,<frame>[,<frame>...]`; an error, with the reason, for no folder or no frame. A part that
-/// is not a frame number (1 or more) makes the whole value invalid: a typo must not silently
-/// dump nothing.
 fn parse(value: &str) -> Result<Asked, String> {
     let mut parts = value.split(',').map(str::trim);
     let dir = parts
@@ -49,7 +34,6 @@ fn parse(value: &str) -> Result<Asked, String> {
     Ok(Asked { dir, frames })
 }
 
-/// The switch, read once.
 fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
     ASKED
@@ -62,146 +46,44 @@ fn asked() -> Option<&'static Asked> {
         .as_ref()
 }
 
-/// Presents seen so far (only counted while the switch is on): the frame number of the present
-/// being run. One `Job::Present` runs per title present, in order, so this follows `PRESENTS`.
 static SEEN: AtomicU64 = AtomicU64::new(0);
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-/// How long a dump waits for the GPU to finish its frame before it reads what is there.
 const GPU_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// 8-bit RGBA/BGRA and R10G10B10A2: four bytes a texel, read back straight into RGB.
-fn supported_format(format: Format) -> bool {
-    matches!(
-        format,
-        Format::Rgb10a2Unorm
-            | Format::Rgba8Unorm
-            | Format::Rgba8UnormSrgb
-            | Format::Bgra8Unorm
-            | Format::Bgra8UnormSrgb
-    )
+fn skip(frame: u64, reason: &'static str) {
+    let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::info!(present = frame, skipped = n, reason, "present dump skipped");
 }
 
-enum Prepared {
-    Dump {
-        w: usize,
-        h: usize,
-        format: Format,
-        tex: Rc<Texture>,
-    },
-    NotFound,
-    UnsupportedFormat {
-        w: usize,
-        h: usize,
-        format: Format,
-    },
-    SizeMismatch {
-        w: usize,
-        h: usize,
-        host_w: usize,
-        host_h: usize,
-        format: Format,
-    },
-    SignalFailed(String),
-}
-
-/// A present of title textures `keys` on title queue `queue` was handed to the title
-/// (`glue::present_now`). Dumps it if its frame is listed.
+/// A present of title textures `keys` on title queue `queue` was handed to the title.
 pub(crate) fn presented(queue: usize, keys: &[usize]) {
     let Some(asked) = asked() else { return };
     let frame = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
     if !asked.frames.contains(&frame) {
         return;
     }
-    let Some(&key) = keys.first() else { return };
-    // Capture texture metadata and clone the host `Rc<Texture>` under TITLE before releasing the
-    // lock to wait: `key` is never dereferenced after waiting.
-    let Some(prepared) = with_title(|t| {
-        let Some(tex) = t.texture_of(key) else {
-            return Prepared::NotFound;
-        };
-        let Some(desc) = t.title_desc(key) else {
-            return Prepared::NotFound;
-        };
-        let (w, h) = (desc.width, desc.height);
-        let format = tex.format();
-        if !supported_format(desc.format) || !supported_format(format) {
-            return Prepared::UnsupportedFormat {
-                w,
-                h,
-                format: desc.format,
-            };
-        }
-        let (host_w, host_h) = tex.dimensions();
-        if w == 0
-            || h == 0
-            || (host_w, host_h) != (w, h)
-            || w.checked_mul(h).and_then(|n| n.checked_mul(4)).is_none()
-        {
-            return Prepared::SizeMismatch {
-                w,
-                h,
-                host_w,
-                host_h,
-                format,
-            };
-        }
-        if let Err(e) = t.signal_internal(queue, frame) {
-            return Prepared::SignalFailed(e);
-        }
-        Prepared::Dump { w, h, format, tex }
-    }) else {
-        return;
-    };
-    let (w, h, format, tex) = match prepared {
-        Prepared::Dump { w, h, format, tex } => (w, h, format, tex),
-        Prepared::NotFound => {
-            tracing::info!(
-                present = frame,
-                key = format!("{key:#x}"),
-                "presented frame not dumped (texture not found)"
-            );
-            return;
-        }
-        Prepared::UnsupportedFormat { w, h, format } => {
-            tracing::info!(
-                present = frame,
-                w,
-                h,
-                format = ?format,
-                "presented frame not dumped (unsupported format)"
-            );
-            return;
-        }
-        Prepared::SizeMismatch {
-            w,
-            h,
-            host_w,
-            host_h,
-            format,
-        } => {
-            tracing::info!(
-                present = frame,
-                w,
-                h,
-                host_w,
-                host_h,
-                format = ?format,
-                "presented frame not dumped (host texture size mismatch)"
-            );
-            return;
-        }
-        Prepared::SignalFailed(error) => {
+    // Capture target is the presented drawable; TitlePlane is the known black path.
+    debug_assert_eq!(present_dump_target(), PresentDumpTarget::Presented);
+    let _ = keys;
+    match with_title(|t| t.signal_internal(queue, frame)) {
+        Some(Ok(())) => {}
+        Some(Err(e)) => {
             tracing::warn!(
                 present = frame,
-                %error,
+                %e,
                 "presented frame not dumped (failed to queue GPU signal)"
             );
+            skip(frame, "signal_failed");
             return;
         }
-    };
+        None => {
+            skip(frame, "no_title");
+            return;
+        }
+    }
     let start = std::time::Instant::now();
     let finished = loop {
-        // The lock is let go between polls: other threads keep the held queues moving.
         let reached = with_title(|t| t.poll_internal());
         match reached {
             Some(v) if v >= frame => break true,
@@ -211,18 +93,16 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
         }
     };
     let waited_ms = start.elapsed().as_millis() as u64;
-    let Some(raw) = with_title(|t| {
-        let mut raw = vec![0u8; w * h * 4];
-        t.host
-            .backend
-            .read_texture(&tex, 0, 0, &mut raw, w * 4, w * h * 4);
-        // Drop `Rc<Texture>` under `TITLE`, matching every other clone/drop of host `Rc`s.
-        drop(tex);
-        raw
-    }) else {
+    if !finished {
+        skip(frame, "gpu_not_finished");
+        return;
+    }
+    let Some((w, h, bgra)) = with_title(|t| t.surface().and_then(|s| s.read_last())).flatten()
+    else {
+        skip(frame, "no_presented_drawable");
         return;
     };
-    let px = ppm(w, h, format, &raw);
+    let px = ppm(w, h, Format::Bgra8Unorm, &bgra);
     let name = format!("present_{frame}.ppm");
     if write(&asked.dir, &name, &px) {
         tracing::info!(
@@ -230,16 +110,16 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
             file = name,
             w,
             h,
-            format = ?format,
+            format = ?Format::Bgra8Unorm,
             finished,
             waited_ms,
             "presented frame dumped"
         );
+    } else {
+        skip(frame, "write_failed");
     }
 }
 
-/// `raw` (`w` by `h` texels of four bytes in `format`) as a P6 PPM, alpha dropped. The 10-bit
-/// channels keep their top 8 bits: the picture as it is encoded, not tone-mapped.
 fn ppm(w: usize, h: usize, format: Format, raw: &[u8]) -> Vec<u8> {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     out.reserve(w * h * 3);
@@ -256,8 +136,6 @@ fn ppm(w: usize, h: usize, format: Format, raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Writes `bytes` to `dir/name`, making the folder first. The first failure is logged, later
-/// ones are not.
 fn write(dir: &str, name: &str, bytes: &[u8]) -> bool {
     static WARNED: AtomicBool = AtomicBool::new(false);
     let dir = std::path::Path::new(dir);
@@ -277,7 +155,6 @@ fn write(dir: &str, name: &str, bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn a_value_names_a_folder_and_frames() {
         let a = parse("/tmp/x, 300,120,,120").unwrap();
@@ -307,11 +184,15 @@ mod tests {
             &ppm(1, 1, Format::Bgra8Unorm, &[1, 2, 3, 4])[head..],
             [3, 2, 1]
         );
-        // R10G10B10A2: r = 0x3ff, g = 0x200, b = 0x004.
         let v: u32 = 0x3ff | (0x200 << 10) | (0x004 << 20);
         assert_eq!(
             &ppm(1, 1, Format::Rgb10a2Unorm, &v.to_le_bytes())[head..],
             [0xff, 0x80, 0x01]
         );
+    }
+
+    #[test]
+    fn present_dump_wiring_uses_presented_drawable() {
+        assert_eq!(present_dump_target(), PresentDumpTarget::Presented);
     }
 }
