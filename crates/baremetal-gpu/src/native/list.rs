@@ -1514,6 +1514,15 @@ impl Binding {
             if unbounded_texture_writes && info.writes_textures {
                 m |= baremetal_backend::backend::HEAP_WRITE_TEXTURES;
             }
+            // TypedBuffer UAV stores write Metal texture views; buffer-only write mask would
+            // let CONCURRENT_RUN race a later image sample (per-pixel SPECKLE).
+            if m & baremetal_backend::backend::HEAP_WRITE_TEXTURES == 0
+                && info.writes_textures
+                && info.typed_buffers
+                && unbounded_buffer_writes
+            {
+                m |= baremetal_backend::backend::HEAP_WRITE_TEXTURES;
+            }
             if m != 0 { m } else { baremetal_backend::backend::HEAP_WRITE_BOTH }
         };
         let typed_buffers = info.typed_buffers;
@@ -3204,10 +3213,9 @@ fn scan_dxil_info(
                                             }
                                             WriteOpKind::TypedBuffer => {
                                                 h.buffer_writes = true;
+                                                // Metal texture view: Texture L1 + image RAW.
+                                                h.texture_writes = true;
                                                 *wrote_texture = true;
-                                                if is_tex {
-                                                    h.texture_writes = true;
-                                                }
                                             }
                                             WriteOpKind::RawBuffer => {
                                                 h.buffer_writes = true;
@@ -3348,6 +3356,10 @@ fn scan_dxil_info(
                                         if fn_create_from_heap.is_some() {
                                             stage_unbounded_buffers = true;
                                             stage_unbounded_buffer_writes = true;
+                                            // TypedBuffer UAV is a Metal texture view — image
+                                            // samples need Texture L1 (per-pixel SPECKLE).
+                                            stage_unbounded_textures = true;
+                                            stage_unbounded_texture_writes = true;
                                         }
                                         has_buffer_uav = true;
                                         no_texture_writes = false;
@@ -6181,10 +6193,19 @@ mod dxil_scanner_tests {
         assert!(!store_info.reads_typed_buffers, "bufferStore-only must not set reads_typed_buffers");
         assert!(store_info.writes_textures, "TypedBuffer UAV store writes through a Metal texture view");
         assert!(store_info.unbounded_buffer_writes);
-        assert!(!store_info.unbounded_texture_writes);
+        assert!(
+            store_info.unbounded_texture_writes,
+            "TypedBuffer UAV is a Metal texture view: image samples need Texture L1 (SPECKLE)"
+        );
         let store_binding = Binding::of(&host_cs(store_dxil));
         assert!(store_binding.typed_buffers);
         assert!(!store_binding.reads_typed_buffers);
+        assert_eq!(
+            store_binding.effective_unbounded_write_mask()
+                & baremetal_backend::backend::HEAP_WRITE_TEXTURES,
+            baremetal_backend::backend::HEAP_WRITE_TEXTURES,
+            "TypedBuffer UAV write mask must include textures for hazard tracking"
+        );
 
         // 2. Positive control: bufferLoad sets both typed_buffers and reads_typed_buffers.
         let mut load = MiniDxil::new(

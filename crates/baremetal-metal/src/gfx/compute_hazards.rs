@@ -473,6 +473,10 @@ static SYNTH_SAME_PIPE_WAVE_SAVED: std::sync::atomic::AtomicU64 =
 /// later wave samples — the unordered-sample path behind boat-deck SPECKLE.
 static UNORDERED_TEX_SAMPLE_KEPT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Same class as [`UNORDERED_TEX_SAMPLE_KEPT`], but the writer is not a multi-group tile fill
+/// (`groups` ≤ 1×1): race is whole-surface / per-pixel, not a dkCut tile hole.
+static UNORDERED_PIXEL_SAMPLE_KEPT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// `writes_textures` with no named root armed `unbounded_tex_writes` (TypedBuffer UAV fail-closed).
 static WRITES_TEX_UNTRACKED_ARMED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -484,6 +488,11 @@ static LAST_TEX_RAW_TILE_XY: std::sync::atomic::AtomicU64 =
 #[cfg(test)]
 pub(crate) fn unordered_tex_sample_kept_for_test() -> u64 {
     UNORDERED_TEX_SAMPLE_KEPT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn unordered_pixel_sample_kept_for_test() -> u64 {
+    UNORDERED_PIXEL_SAMPLE_KEPT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -500,6 +509,7 @@ pub(crate) fn last_tex_raw_tile_xy_for_test() -> Option<(u32, u32)> {
 #[cfg(test)]
 pub(crate) fn reset_decknoise_counters_for_test() {
     UNORDERED_TEX_SAMPLE_KEPT.store(0, std::sync::atomic::Ordering::Relaxed);
+    UNORDERED_PIXEL_SAMPLE_KEPT.store(0, std::sync::atomic::Ordering::Relaxed);
     WRITES_TEX_UNTRACKED_ARMED.store(0, std::sync::atomic::Ordering::Relaxed);
     LAST_TEX_RAW_TILE_XY.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2394,6 +2404,19 @@ impl Wave {
                 Some(reason)
             }
         };
+        // DXIL `writes_textures` with empty complete ranges (no KnownRoot / TypedBuffer slot):
+        // fail closed so CONCURRENT_RUN cannot elide Title before an image sample (SPECKLE).
+        if access.writes_textures
+            && !access.buffer_only
+            && access.ranges_complete
+            && access.ranges.is_empty()
+            && self.tex_writes.is_empty()
+            && !self.unbounded_tex_writes
+            && !self.shader_tex_write_untracked
+        {
+            self.shader_tex_write_untracked = true;
+            WRITES_TEX_UNTRACKED_ARMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.unbounded_tex_writes
             || self.shader_tex_write_untracked
             || !self.tex_writes.is_empty()
@@ -7646,10 +7669,16 @@ fn plan_title_waves_with_scratch<T: Copy>(
             if tex_conflict {
                 // UAV/TypedBuffer write → sample without Title is the SPECKLE / dkCut path.
                 UNORDERED_TEX_SAMPLE_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Tiled writers: last group is the at-risk tile if Title were elided (dkCut).
                 let gx = prior.tex_write_groups[0].max(1);
                 let gy = prior.tex_write_groups[1].max(1);
-                note_unwritten_tile(gx.saturating_sub(1), gy.saturating_sub(1));
+                if gx > 1 || gy > 1 {
+                    // Tiled writers: last group is the at-risk tile if Title were elided (dkCut).
+                    note_unwritten_tile(gx.saturating_sub(1), gy.saturating_sub(1));
+                } else {
+                    // 1×1 / unknown groups: whole-surface race reads as per-pixel salt-and-pepper.
+                    UNORDERED_PIXEL_SAMPLE_KEPT
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             if pass3_tex_boundary {
                 false
@@ -10139,6 +10168,14 @@ mod tests {
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
         };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
         let (p1, p2) = make_test_pipelines(&metal);
         let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
         // B1: raw UAV pool. B2: disjoint typed-SRV pool (no alias with B1).
@@ -11479,6 +11516,14 @@ mod tests {
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
         };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
         let (p1, p2) = make_test_pipelines(&metal);
         let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
         let (pool_b1, base_b1) = metal.host_buffer(4096).unwrap();
@@ -19802,6 +19847,14 @@ mod tests {
         let Some(metal) = crate::msc::test_resource(Metal::new()) else {
             return;
         };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
         let (p1, p2) = make_test_pipelines(&metal);
         let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
         let (pool, base) = metal.host_buffer(4096).unwrap();
@@ -23928,6 +23981,166 @@ mod tests {
         cover[5] = false; // tile (1,1) in a 4-wide row
         assert_eq!(unwritten_tile_coords(&cover, 4), vec![(1, 1)]);
         assert_eq!(last_tex_raw_tile_xy_for_test(), Some((1, 1)));
+    }
+
+    /// SPECKLE (c): `writes_textures` with no heap slot (empty ranges) is a whole-surface / per-pixel
+    /// UAV→sample race under CONCURRENT_RUN — prior decknoise only armed when a TypedBuffer slot
+    /// appeared in ranges (tile-shaped). Ordered independent buffers must not bump the pixel counter.
+    #[test]
+    fn concurrent_run_keeps_writes_textures_without_slot_before_sample_as_per_pixel() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::mtl4::set_metal_concurrent_run_for_test(Option::None);
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+                set_compute_wave_dag_for_test(Option::None);
+            }
+        }
+        let _reset = Reset;
+        reset_decknoise_counters_for_test();
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Off)));
+        set_compute_wave_dag_for_test(Some(false));
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(2));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        let resolve = pool_resolver(&[&pool]);
+        let empty: &[HeapRange] = &[];
+        let buf_w = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, writes_tex: bool, unb_tex: bool, groups: [usize; 3], barrier| {
+            Dispatch {
+                pipeline: pipe,
+                root: RootArgs::default(),
+                resources: Vec::new(),
+                heaps: Heaps {
+                    resource: Some(&heap),
+                    sampler: Option::None,
+                },
+                heap_access: HeapAccess {
+                    all_stages: if unb_tex { 0xff } else { 0 },
+                    all_writes: false,
+                    heap_write_mask: 0,
+                    ranges,
+                    ranges_complete: true,
+                    guest_descriptors: false,
+                    buffer_only: !writes_tex && !unb_tex,
+                    writes_textures: writes_tex,
+                    reads_typed_buffers: writes_tex,
+                    unbounded_typed_buffers: false,
+                    unbounded_buffers: false,
+                    unbounded_textures: unb_tex,
+                    va_aliases: false,
+                    untracked_resources: false,
+                    untracked_writes: false,
+                    root_cbv_reads: &[],
+                },
+                root_heap_views: Option::None,
+                groups,
+                threads_per_group: [1; 3],
+                indirect: Option::None,
+                count: Option::None,
+                barrier_before: barrier,
+            }
+        };
+
+        let armed_before = writes_tex_untracked_armed_for_test();
+        let pixel_before = unordered_pixel_sample_kept_for_test();
+        let kept_before = unordered_tex_sample_kept_for_test();
+
+        // Unordered: writes_textures, no KnownRoot / TypedBuffer slot, 1×1 groups → per-pixel.
+        let unordered = [
+            mk(&p1, empty, true, false, [1, 1, 1], BarrierBefore::None),
+            mk(&p2, empty, false, true, [1, 1, 1], BarrierBefore::Title),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &unordered,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            planned.active[1].1,
+            BarrierBefore::Title,
+            "writes_textures without a heap slot must keep Title before image sample"
+        );
+        assert!(
+            writes_tex_untracked_armed_for_test() > armed_before,
+            "empty-range writes_textures must arm untracked texture-write fail-closed"
+        );
+        assert!(
+            unordered_tex_sample_kept_for_test() > kept_before,
+            "texture conflict must count as unordered-sample keep"
+        );
+        assert!(
+            unordered_pixel_sample_kept_for_test() > pixel_before,
+            "1×1 writer must count as per-pixel unordered keep, not a dkCut tile"
+        );
+        assert_eq!(
+            last_tex_raw_tile_xy_for_test(),
+            Option::<(u32, u32)>::None,
+            "per-pixel path must not record a tiled dkCut hole"
+        );
+        assert!(
+            matches!(
+                planned.planned_scope[1],
+                PlannedScope::Textures | PlannedScope::Full
+            ),
+            "Texture L1 must flush after untracked texture write, got {:?}",
+            planned.planned_scope[1]
+        );
+
+        // Ordered control: disjoint buffer writers elide; pixel counter stays put.
+        let (pool_b, base_b) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 2, &pool_b, base_b, 64);
+        let resolve2 = pool_resolver(&[&pool, &pool_b]);
+        let w2 = [HeapRange {
+            start: 2,
+            end: 3,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let pixel_mid = unordered_pixel_sample_kept_for_test();
+        let independent = [
+            mk(&p1, &buf_w, false, false, [1, 1, 1], BarrierBefore::None),
+            mk(&p2, &w2, false, false, [1, 1, 1], BarrierBefore::Title),
+        ];
+        let (indep, _) = plan_with_mode(
+            &metal,
+            &independent,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve2,
+        );
+        assert_eq!(
+            indep.active[1].1,
+            BarrierBefore::None,
+            "disjoint buffer writers must still elide under concurrent-run"
+        );
+        assert_eq!(
+            unordered_pixel_sample_kept_for_test(),
+            pixel_mid,
+            "ordered independent sample must not bump per-pixel unordered counter"
+        );
     }
 
     /// Proven named-resource texture RAW narrows; unproven stays Full; switch-off matches today's emission.
