@@ -8256,7 +8256,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         named
     }
 
-    /// Consult [`NativeHeap::sample_entry_ready`] for pending / shown-unmirrored slots in bound tables.
+    /// Consult [`NativeHeap::sample_entry_ready`] for pending / shown-unmirrored slots in bound tables
+    /// and, for heap-indexed draws, the bound resource heap outside those spans.
     #[cfg(target_os = "macos")]
     fn ensure_sample_ready_lists(&mut self, lists: &[&NativeList<B>]) {
         if !sample_ready::on() {
@@ -8264,13 +8265,24 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         for list in lists {
             for cmd in &list.cmds {
-                let (root, binding, stage) = match cmd {
-                    super::list::Cmd::Draw { root, binding, .. } => {
-                        (root.as_slice(), binding.as_deref(), "draw")
-                    }
-                    super::list::Cmd::Dispatch { root, pso, .. } => {
-                        (root.as_slice(), pso.binding.as_ref(), "dispatch")
-                    }
+                let (root, binding, res_heap, stage) = match cmd {
+                    super::list::Cmd::Draw {
+                        root,
+                        binding,
+                        heaps,
+                        ..
+                    } => (root.as_slice(), binding.as_deref(), heaps.0.as_ref(), "draw"),
+                    super::list::Cmd::Dispatch {
+                        root,
+                        pso,
+                        heaps,
+                        ..
+                    } => (
+                        root.as_slice(),
+                        pso.binding.as_ref(),
+                        heaps.0.as_ref(),
+                        "dispatch",
+                    ),
                     _ => continue,
                 };
                 for (slot, r) in root.iter().enumerate() {
@@ -8281,22 +8293,41 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         continue;
                     }
                     let end = NativeHost::<B>::table_span(heap, slot, *at, binding).end;
-                    let mut indices = Vec::new();
-                    heap.pending_mirror
-                        .borrow()
-                        .for_each_in(*at..end, |i, _| indices.push(i));
-                    for (i, _) in heap.shown_entries() {
-                        if i >= *at && i < end && heap.mirrored.borrow().get(&i).is_none() {
-                            indices.push(i);
-                        }
-                    }
-                    indices.sort_unstable();
-                    indices.dedup();
-                    for index in indices {
-                        self.ensure_sample_entry_ready(heap, index, stage);
-                    }
+                    self.ensure_sample_ready_indices(heap, *at, end, stage);
+                }
+                // remirror_tables never visits bindless indices outside Root::Table spans.
+                let heap_indexed = binding.is_some_and(|b| b.bake_meta().is_heap_draw);
+                if heap_indexed
+                    && let Some(heap) = res_heap
+                    && heap.kind == baremetal_backend::resources::HeapKind::Resource
+                {
+                    self.ensure_sample_ready_indices(heap, 0, heap.count, "bindless");
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_sample_ready_indices(
+        &mut self,
+        heap: &super::list::NativeHeap<B>,
+        at: usize,
+        end: usize,
+        stage: &'static str,
+    ) {
+        let mut indices = Vec::new();
+        heap.pending_mirror
+            .borrow()
+            .for_each_in(at..end, |i, _| indices.push(i));
+        for (i, _) in heap.shown_entries() {
+            if i >= at && i < end && heap.mirrored.borrow().get(&i).is_none() {
+                indices.push(i);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        for index in indices {
+            self.ensure_sample_entry_ready(heap, index, stage);
         }
     }
 
@@ -8795,6 +8826,67 @@ mod sample_mip_content_tests {
             "Upload stage must queue the shown texture for the commit upload round"
         );
         assert!(sample_ready::upload_attached() >= 1);
+        let _ = slots;
+    }
+
+    // Bindless indices outside Root::Table spans: table-only readiness left pending → magenta.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sample_entry_ready_forces_bindless_pending_outside_table_span() {
+        use crate::native::list::{Binding, Cmd, ComputePso, NativeList, Root};
+        use baremetal_backend::resources::HeapKind;
+        use super::sample_ready;
+        use std::rc::Rc;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let slots = vec![0u32; 32 * 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 32)
+            .unwrap();
+        let live = t.host.memory.generation();
+        // Outside the bound table span (slot 0 covers only entry 0).
+        let bindless = 20;
+        heap.pending_mirror
+            .borrow_mut()
+            .insert(bindless, ([0u8; 12], live, 0));
+        assert!(
+            heap.sample_entry_ready(bindless, live).is_err(),
+            "pending at live gen must be not-ready before keep_named"
+        );
+        let binding = Binding {
+            heap: true,
+            table_entries: vec![(0, 1)],
+            name: "bindless_sample_ready".into(),
+            ..Binding::default()
+        };
+        let mut list = NativeList::default();
+        list.cmds.push(Cmd::Dispatch {
+            pso: Rc::new(ComputePso {
+                pso: (),
+                threads: [64, 1, 1],
+                binding: Some(binding),
+            }),
+            root: vec![Some(Root::Table(heap.clone(), 0))],
+            heaps: (Some(heap.clone()), None),
+            groups: [1, 1, 1],
+            threads: [64, 1, 1],
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        });
+        let before = sample_ready::forced_mirror();
+        let _named = t.keep_named(std::iter::once(&list));
+        assert!(
+            sample_ready::forced_mirror() > before,
+            "heap-indexed dispatch must force pending mirrors outside the Root::Table span"
+        );
+        assert!(
+            heap.pending_mirror.borrow().get(&bindless).is_none(),
+            "bindless pending mirror must be cleared before sync/encode"
+        );
         let _ = slots;
     }
 
