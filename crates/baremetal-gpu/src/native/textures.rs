@@ -71,6 +71,14 @@ pub(super) mod sample_ready {
     static FIRST: std::sync::Mutex<Option<(usize, u64, &'static str)>> =
         std::sync::Mutex::new(None);
 
+    static MIP_FORCED_MIRROR: AtomicU64 = AtomicU64::new(0);
+    static MIP_UPLOAD_ATTACHED: AtomicU64 = AtomicU64::new(0);
+    static MIP_DEPENDENCY: AtomicU64 = AtomicU64::new(0);
+    static MIP_LOGGED: AtomicBool = AtomicBool::new(false);
+    /// First not-ready mip sample: (texture key, mip, draw stage, verdict).
+    static MIP_FIRST: std::sync::Mutex<Option<(usize, u32, &'static str, &'static str)>> =
+        std::sync::Mutex::new(None);
+
     #[cfg(test)]
     thread_local! {
         static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -109,12 +117,25 @@ pub(super) mod sample_ready {
         UPLOAD_ATTACHED.load(Ordering::Relaxed)
     }
 
+    pub fn mip_forced_mirror() -> u64 {
+        MIP_FORCED_MIRROR.load(Ordering::Relaxed)
+    }
+
+    pub fn mip_upload_attached() -> u64 {
+        MIP_UPLOAD_ATTACHED.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub fn reset_counts() {
         FORCED_MIRROR.store(0, Ordering::Relaxed);
         UPLOAD_ATTACHED.store(0, Ordering::Relaxed);
         LOGGED.store(false, Ordering::Relaxed);
         *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        MIP_FORCED_MIRROR.store(0, Ordering::Relaxed);
+        MIP_UPLOAD_ATTACHED.store(0, Ordering::Relaxed);
+        MIP_DEPENDENCY.store(0, Ordering::Relaxed);
+        MIP_LOGGED.store(false, Ordering::Relaxed);
+        *MIP_FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Record a forced remirror for a not-ready sample.
@@ -127,6 +148,44 @@ pub(super) mod sample_ready {
     pub fn note_upload_attached(index: usize, generation: u64, stage: &'static str) {
         UPLOAD_ATTACHED.fetch_add(1, Ordering::Relaxed);
         note_first(index, generation, stage);
+    }
+
+    /// Record a not-ready [`super::sample_mip_content`] verdict acted on before draw.
+    pub fn note_mip(
+        texture: usize,
+        mip: u32,
+        stage: &'static str,
+        verdict: &'static str,
+    ) {
+        match verdict {
+            "alias" => {
+                MIP_FORCED_MIRROR.fetch_add(1, Ordering::Relaxed);
+            }
+            "upload" => {
+                MIP_UPLOAD_ATTACHED.fetch_add(1, Ordering::Relaxed);
+            }
+            "dependency" => {
+                MIP_DEPENDENCY.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        {
+            let mut g = MIP_FIRST.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some((texture, mip, stage, verdict));
+            }
+        }
+        if MIP_LOGGED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let first = MIP_FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        tracing::info!(
+            forced_mirror = MIP_FORCED_MIRROR.load(Ordering::Relaxed),
+            upload_attached = MIP_UPLOAD_ATTACHED.load(Ordering::Relaxed),
+            dependency = MIP_DEPENDENCY.load(Ordering::Relaxed),
+            first = ?first,
+            "sample-mip-content: not-ready mips forced before draw"
+        );
     }
 
     fn note_first(index: usize, generation: u64, stage: &'static str) {
@@ -3579,7 +3638,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Act on [`super::list::NativeHeap::sample_entry_ready`] for a sampling bind: force a pending
-    /// mirror or queue the shown texture for the upload round the commit already waits.
+    /// mirror or queue the shown texture for the upload round the commit already waits. Then consult
+    /// [`Self::sample_mip_content_of`] so alias-gen / per-mip upload gaps fail closed too.
     #[cfg(target_os = "macos")]
     pub(crate) fn ensure_sample_entry_ready(
         &mut self,
@@ -3602,6 +3662,50 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         self.host
             .ensure_sample_entry_ready(heap, index, live, stage);
+        if let Some(key) = heap.shows_at(index) {
+            self.ensure_sample_mip_content(heap, index, key, live, stage);
+        }
+    }
+
+    /// Act on [`sample_mip_content_of`] for a shown sampling bind: same Alias/Upload/Dependency
+    /// actions as the heap path. `pool_alias_gen` is content gen; `live` is the live pool table.
+    #[cfg(target_os = "macos")]
+    fn ensure_sample_mip_content(
+        &mut self,
+        heap: &super::list::NativeHeap<B>,
+        index: usize,
+        key: usize,
+        live: u64,
+        stage: &'static str,
+    ) {
+        // Base mip: streamed terrain samples missing content as magenta when the live gen moved.
+        const MIP: u32 = 0;
+        let content = self.sample_mip_content_of(
+            key,
+            MIP,
+            self.pool_alias_gen,
+            live,
+            SampleDependency::CpuUploaded,
+        );
+        let Some(incomplete) = content.incomplete else {
+            return;
+        };
+        let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
+        match incomplete {
+            SampleContentStage::Alias => {
+                self.host.mirror_index(heap, index);
+                sample_ready::note_mip(key, MIP, stage, "alias");
+            }
+            SampleContentStage::Upload => {
+                self.unloaded.insert(owner);
+                self.host.queue_sample_upload(key);
+                self.host.mirror_index(heap, index);
+                sample_ready::note_mip(key, MIP, stage, "upload");
+            }
+            SampleContentStage::Dependency => {
+                sample_ready::note_mip(key, MIP, stage, "dependency");
+            }
+        }
     }
 
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
@@ -8256,8 +8360,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         named
     }
 
-    /// Consult [`NativeHeap::sample_entry_ready`] for pending / shown-unmirrored slots in bound tables
-    /// and, for heap-indexed draws, the bound resource heap outside those spans.
+    /// Consult heap + mip sample-ready for pending / shown slots in bound tables and, for
+    /// heap-indexed draws, the bound resource heap outside those spans.
     #[cfg(target_os = "macos")]
     fn ensure_sample_ready_lists(&mut self, lists: &[&NativeList<B>]) {
         if !sample_ready::on() {
@@ -8319,8 +8423,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         heap.pending_mirror
             .borrow()
             .for_each_in(at..end, |i, _| indices.push(i));
+        // Mirrored shown entries too: heap Ok can still lack mip content for the live pool gen.
         for (i, _) in heap.shown_entries() {
-            if i >= at && i < end && heap.mirrored.borrow().get(&i).is_none() {
+            if i >= at && i < end {
                 indices.push(i);
             }
         }
@@ -8888,6 +8993,235 @@ mod sample_mip_content_tests {
             "bindless pending mirror must be cleared before sync/encode"
         );
         let _ = slots;
+    }
+
+    // Shown+mirrored with clear uploaded_mips: heap sample_entry_ready is Ok; mip model must Upload.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sample_mip_content_attaches_upload_when_shown_mirrored_lacks_mips() {
+        use baremetal_backend::resources::HeapKind;
+        use super::sample_ready;
+        use crate::native::host::MirrorStamp;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let mem = vec![0u8; size];
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: mem.as_ptr(),
+                size,
+            },
+        );
+        assert!(t.realize(1));
+        {
+            let tr = t.textures.get_mut(&1).unwrap();
+            tr.uploads = 0;
+            tr.uploaded_mips = 0;
+            tr.blank = false;
+        }
+        t.unloaded.remove(&1);
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(1));
+        let live = t.host.memory.generation();
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], live, 0, false, false, false, Some((1, 1))),
+        );
+        assert!(
+            heap.sample_entry_ready(0, live).is_ok(),
+            "mirrored shown entry is heap-ready; mip model must still gate"
+        );
+        let before = sample_ready::mip_upload_attached();
+        t.ensure_sample_entry_ready(&heap, 0, "draw");
+        assert!(
+            sample_ready::mip_upload_attached() > before,
+            "sample_mip_content_of Upload must attach the upload round"
+        );
+        assert!(
+            t.unloaded.contains(&1),
+            "Upload stage must queue the shown texture for sync_dirty"
+        );
+        assert!(
+            t.host.take_sample_uploads().contains(&1),
+            "shown key must be queued for the pre-commit upload round"
+        );
+        let _ = (slots, mem);
+    }
+
+    // Live pool gen advanced under a still-uploaded binding before refresh_pool_aliases.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sample_mip_content_forces_alias_when_live_pool_gen_advances() {
+        use baremetal_backend::resources::HeapKind;
+        use super::sample_ready;
+        use crate::native::host::MirrorStamp;
+        use crate::native::memory::PoolInfo;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let pools = Arc::new(PoolTable::default());
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let pool_mem = vec![0xAAu8; size];
+        let pool = PoolInfo {
+            id: 31,
+            base: pool_mem.as_ptr() as usize,
+            len: size,
+            memory_entry: None,
+        };
+        pools.pool_created(&pool);
+        let va = 0x7_1000_0000usize;
+        pools.mapped(va, size, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), pools.clone());
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: va as *const u8,
+                size,
+            },
+        );
+        assert!(t.realize(1));
+        {
+            let tr = t.textures.get_mut(&1).unwrap();
+            tr.uploads = 1;
+            tr.uploaded_mips = 1;
+            tr.blank = false;
+        }
+        t.unloaded.remove(&1);
+        t.pool_alias_gen = pools.generation();
+        // Remap bumps live gen while content still claims the prior alias gen.
+        let pool_mem2 = vec![0xBBu8; size];
+        let pool2 = PoolInfo {
+            id: 32,
+            base: pool_mem2.as_ptr() as usize,
+            len: size,
+            memory_entry: None,
+        };
+        pools.pool_created(&pool2);
+        pools.mapped(va, size, &pool2, 0);
+        let live = pools.generation();
+        assert_ne!(t.pool_alias_gen, live, "content gen must lag live for Alias");
+
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(1));
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], t.pool_alias_gen, 0, false, false, false, Some((1, 1))),
+        );
+        assert!(heap.sample_entry_ready(0, live).is_ok());
+        let before = sample_ready::mip_forced_mirror();
+        t.ensure_sample_entry_ready(&heap, 0, "draw");
+        assert!(
+            sample_ready::mip_forced_mirror() > before,
+            "sample_mip_content_of Alias must force a remirror before draw"
+        );
+        let _ = (slots, pool_mem, pool_mem2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sample_mip_content_switch_off_is_noop() {
+        use baremetal_backend::resources::HeapKind;
+        use super::sample_ready;
+        use crate::native::host::MirrorStamp;
+
+        sample_ready::reset_counts();
+        let _off = sample_ready::force(false);
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 8,
+            height: 8,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let mem = vec![0u8; size];
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 8,
+                height: 8,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: mem.as_ptr(),
+                size,
+            },
+        );
+        assert!(t.realize(1));
+        t.textures.get_mut(&1).unwrap().uploaded_mips = 0;
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(1));
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], 0, 0, false, false, false, Some((1, 1))),
+        );
+        t.ensure_sample_entry_ready(&heap, 0, "draw");
+        assert_eq!(sample_ready::mip_upload_attached(), 0);
+        assert_eq!(sample_ready::mip_forced_mirror(), 0);
+        assert!(t.host.take_sample_uploads().is_empty());
+        let _ = (slots, mem);
     }
 
     #[test]

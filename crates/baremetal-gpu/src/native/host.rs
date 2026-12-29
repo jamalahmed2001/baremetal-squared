@@ -5415,7 +5415,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// Sample-ready check for pending / shown-unmirrored entries in `at..end`.
+    /// Sample-ready check for pending / shown entries in `at..end` (mirrored shown included so
+    /// Title's mip-content follow-up can run on the same set).
     #[cfg(target_os = "macos")]
     pub(crate) fn ensure_sample_ready_span(
         &self,
@@ -5433,7 +5434,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .borrow()
             .for_each_in(at..end, |i, _| indices.push(i));
         for (i, _) in heap.shown_entries() {
-            if i >= at && i < end && heap.mirrored.borrow().get(&i).is_none() {
+            if i >= at && i < end {
                 indices.push(i);
             }
         }
