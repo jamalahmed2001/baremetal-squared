@@ -183,6 +183,16 @@ pub fn options() -> Options {
         // `BAREMETAL_RCP_FAST=1`: CS/PS `v_rcp_f32` as `fdiv arcp` (zverdvd 68f0d31ad). Part of
         // the options, so of the shader cache key.
         rcp_fast: super::rcp_fast::enabled(),
+        // Apple9 fast shader math (WinMac parity): shorter exact f16 narrowing, plain FMin/FMax,
+        // legacy mul lowering, and the exact clean-up passes. Switches default OFF; all four are
+        // part of the shader cache key and are baked by the offline prewarm.
+        f16_lean: baremetal_core::switches::F16_LEAN.on(),
+        fast_minmax: baremetal_core::switches::FAST_MINMAX.on(),
+        fast_legacy_mul: baremetal_core::switches::FAST_LEGACY_MUL.on(),
+        shader_clean: baremetal_shader::emit::shader_clean_passes(
+            std::env::var("BAREMETAL_SHADER_CLEAN").ok().as_deref(),
+            std::env::var("BAREMETAL_SHADER_CLEAN_PASSES").ok().as_deref(),
+        ),
         // Host companion sampler-words side buffer (`t3, space 2`) for #11 sampler-dword reads.
         sampler_words: true,
         ..Options::default()
