@@ -1464,6 +1464,28 @@ impl Upscale {
             order.barrier();
         }
         blit.end();
+        if encoded.is_ok() {
+            let t = crate::wire_overlay::Target {
+                input: [input[0] as u32, input[1] as u32],
+                output: [desc.output[0] as u32, desc.output[1] as u32],
+                jitter: pass.jitter,
+                reversed: TITLE_DEPTH_REVERSED,
+                near: 0.0,
+            };
+            crate::wire_overlay::upscaled(pass.jitter);
+            if let Some(plan) = crate::wire_overlay::resolve_plan(&t) {
+                if let Some((cov, wdepth)) =
+                    crate::wire_overlay::coverage_targets(&m.dev, plan.size)
+                {
+                    let rgb9e5 = crate::wire_overlay::dst_is_rgb9e5(target);
+                    if let Err(e) = crate::wire_overlay::encode_resolve(
+                        &m.dev, cb, &plan, &cov, &wdepth, target, depth, rgb9e5,
+                    ) {
+                        tracing::warn!(%e, "BAREMETAL_WIRE_OVERLAY: resolve skipped");
+                    }
+                }
+            }
+        }
         encoded.map(|()| true)
     }
 }
