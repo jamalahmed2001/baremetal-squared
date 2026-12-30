@@ -2462,6 +2462,10 @@ pub struct RenderPipeline {
     conservative: bool,
     /// Opt-in 1-pass conservative triangle dilation companion PSO (`BAREMETAL_CONSERVATIVE_RASTER=dilate`).
     pub(crate) conservative_dilate: Option<crate::conservative_dilate::ConservativeDilate>,
+    /// `BAREMETAL_WIRE_OVERLAY`: title vertex + coverage fragment for output-resolution wire redraw.
+    pub(crate) wire_overlay: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    /// Opaque conservative G-buffer fill (wire / string-light work under the upscaler).
+    pub(crate) scene_wire: bool,
     /// The pipeline's target has a stencil plane (the pass attaches it too).
     stencil: bool,
     /// Made for no colour and no depth target ([`targetless_samples`]): its draws run in a pass
@@ -2487,6 +2491,8 @@ impl RenderPipeline {
             raster: self.raster,
             conservative: self.conservative,
             conservative_dilate: self.conservative_dilate.clone(),
+            wire_overlay: self.wire_overlay.clone(),
+            scene_wire: self.scene_wire,
             stencil: self.stencil,
             targetless: self.targetless,
             mesh: self.mesh.clone(),
@@ -13123,6 +13129,8 @@ impl RenderPipeline {
             raster: Raster::default(),
             conservative: false,
             conservative_dilate: None,
+            wire_overlay: None,
+            scene_wire: false,
             stencil: false,
             targetless: false,
             mesh: None,
@@ -13477,7 +13485,7 @@ impl Metal {
 
     /// The pipeline of a compiled state `compiled`: what the passes set beside it.
     fn finish_render(&self, d: &RenderPipelineDesc<'_>, compiled: CompiledRender) -> Result<RenderPipeline, String> {
-        let CompiledRender { pso, mesh, conservative_dilate } = compiled;
+        let CompiledRender { pso, mesh, conservative_dilate, wire_overlay, scene_wire } = compiled;
         let has_stencil = d.depth == Some(Format::D32FloatS8);
         let depth = if d.depth_test.is_some() || (d.stencil.is_some() && has_stencil) {
             let dd = MTLDepthStencilDescriptor::new();
@@ -13515,6 +13523,8 @@ impl Metal {
             raster: d.raster,
             conservative: d.raster.conservative,
             conservative_dilate,
+            wire_overlay,
+            scene_wire,
             stencil: has_stencil,
             // (A mesh pipeline is not given the pass's sample count: it stays a pipeline with targets.)
             targetless: d.mesh.is_none() && d.color.is_empty() && d.depth.is_none(),
@@ -13542,6 +13552,8 @@ pub(crate) struct CompiledRender {
     pub(crate) pso: RenderState,
     pub(crate) mesh: Option<MeshDispatch>,
     pub(crate) conservative_dilate: Option<crate::conservative_dilate::ConservativeDilate>,
+    pub(crate) wire_overlay: Option<RenderState>,
+    pub(crate) scene_wire: bool,
 }
 
 /// The mesh and object stages retained until their compile thread finishes.
@@ -13718,7 +13730,8 @@ impl crate::metal::Compiler {
         want_dilate: bool,
     ) -> Result<CompiledRender, String> {
         let stages = select_render_stages(d, self.msc.target_key(), crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
-        let (pso, mesh, conservative_dilate) = match stages {
+        let scene_wire = crate::wire_overlay::is_scene_wire(d);
+        let (pso, mesh, conservative_dilate, wire_overlay) = match stages {
             RenderStages::Mesh(ms) => {
                 let (pso, mut dispatch) = self.mesh_pipeline(d, &ms)?;
                 // The further passes of a split mesh program: the same pipeline of another
@@ -13732,7 +13745,7 @@ impl crate::metal::Compiler {
                     }
                     dispatch.more.push(state);
                 }
-                (pso, Some(dispatch), None)
+                (pso, Some(dispatch), None, None)
             }
             RenderStages::Vertex(vf) => {
                 let ff = d.ps.map(|ps| self.stage_function(ps, d.ps_layout, d.needs_dual_source()).map(|f| f.1)).transpose()?;
@@ -13760,10 +13773,11 @@ impl crate::metal::Compiler {
                 } else {
                     None
                 };
-                (pso, None, dilate)
+                let overlay = crate::wire_overlay::try_compile_overlay_pso(&self.dev, &vf, d);
+                (pso, None, dilate, overlay)
             }
         };
-        Ok(CompiledRender { pso, mesh, conservative_dilate })
+        Ok(CompiledRender { pso, mesh, conservative_dilate, wire_overlay, scene_wire })
     }
 
     /// The render pipeline state of a vertex and fragment function, with the stage-in layout.
@@ -16826,6 +16840,178 @@ impl Metal {
             e.setLabel(Some(&self.cap_label(l)));
         }
         e.end();
+        self.encode_wire_overlay_cover(cb, rp)?;
+        Ok(())
+    }
+
+    /// After a G-buffer pass: redraw scene-wire draws into coverage at the last upscale's output size.
+    fn encode_wire_overlay_cover(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        rp: &RenderPass<'_, Metal>,
+    ) -> Result<(), String> {
+        if !crate::wire_overlay::on() {
+            return Ok(());
+        }
+        let Some(last) = crate::wire_overlay::last_target() else {
+            return Ok(());
+        };
+        let mut kept = 0usize;
+        let mut items: Vec<(&Draw<'_, Metal>, (f32, f32))> = Vec::new();
+        for d in &rp.draws {
+            if !d.pipeline.scene_wire || d.pipeline.wire_overlay.is_none() {
+                continue;
+            }
+            kept += 1;
+            let Some(v) = d.state.viewport.as_ref() else {
+                continue;
+            };
+            let Some(sxsy) = crate::wire_overlay::draw_scale(Some(v), last.output) else {
+                continue;
+            };
+            if matches!(
+                d.call,
+                DrawCall::Arrays { .. } | DrawCall::Indexed { .. }
+            ) && d.indirect.is_none()
+            {
+                items.push((d, sxsy));
+            }
+        }
+        let Some(plan) = crate::wire_overlay::cover_plan(kept, items.len()) else {
+            return Ok(());
+        };
+        let Some((cov, wdepth)) = crate::wire_overlay::coverage_targets(&self.dev, plan.output) else {
+            return Ok(());
+        };
+        let cover = crate::wire_overlay::Cover {
+            size: plan.output,
+            moved: plan.moved,
+        };
+        if crate::wire_overlay::needs_clear(cover) {
+            crate::wire_overlay::encode_clear(cb, &cov, &wdepth, plan.output)?;
+        }
+        let e = crate::wire_overlay::begin_cover_pass(cb, &cov, &wdepth)?;
+        let frag = plan.frag_args();
+        let frag_p = NonNull::new(frag.as_ptr().cast_mut().cast()).unwrap();
+        e.setScissorRect(MTLScissorRect {
+            x: 0,
+            y: 0,
+            width: plan.output[0] as usize,
+            height: plan.output[1] as usize,
+        });
+        let mut sent = SentRender::default();
+        for (d, (sx, sy)) in &items {
+            let Some(overlay) = d.pipeline.wire_overlay.as_ref() else {
+                continue;
+            };
+            let Some(cull) = d.pipeline.cull else {
+                continue;
+            };
+            let Some(v) = d.state.viewport.as_ref() else {
+                continue;
+            };
+            if set_if_changed(&mut sent.pso, Retained::as_ptr(overlay) as *const u8 as usize) {
+                e.setRenderPipelineState(overlay);
+            }
+            // Coverage fragment args replace the title pixel root at slot 2.
+            // SAFETY: setBytes copies WireArgs before returning.
+            unsafe {
+                e.setFragmentBytes_length_atIndex(frag_p, frag.len(), ARGUMENT_BUFFER);
+            }
+            if set_if_changed(&mut sent.cull, cull) {
+                e.setCullMode(cull);
+            }
+            let r = &d.pipeline.raster;
+            let winding = if r.front_ccw {
+                MTLWinding::CounterClockwise
+            } else {
+                MTLWinding::Clockwise
+            };
+            if set_if_changed(&mut sent.winding, winding) {
+                e.setFrontFacingWinding(winding);
+            }
+            let fill = if r.wireframe {
+                MTLTriangleFillMode::Lines
+            } else {
+                MTLTriangleFillMode::Fill
+            };
+            if set_if_changed(&mut sent.fill, fill) {
+                e.setTriangleFillMode(fill);
+            }
+            bind_root_render_into(&e, d, &mut sent, Some(self), false);
+            // Restore WireArgs after bind_root_render_into wrote the title fragment root.
+            // SAFETY: setBytes copies before returning.
+            unsafe {
+                e.setFragmentBytes_length_atIndex(frag_p, frag.len(), ARGUMENT_BUFFER);
+            }
+            for &(slot, b, title) in &d.vertex_buffers {
+                let off = title as usize - b.base as usize;
+                // SAFETY: live vertex buffer at the converter's bind point.
+                unsafe {
+                    e.setVertexBuffer_offset_atIndex(Some(&b.buf), off, VERTEX_BUFFERS + slot);
+                }
+            }
+            let prim = match d.topology {
+                Topology::Triangles | Topology::Rectangles => MTLPrimitiveType::Triangle,
+                Topology::TriangleStrip => MTLPrimitiveType::TriangleStrip,
+                Topology::Lines => MTLPrimitiveType::Line,
+                Topology::LineStrip => MTLPrimitiveType::LineStrip,
+                Topology::Points => MTLPrimitiveType::Point,
+            };
+            for &(ox, oy) in &plan.samples {
+                e.setViewport(plan.scaled_viewport(v, *sx, *sy, ox, oy));
+                match d.call {
+                    DrawCall::Arrays {
+                        vertex_count,
+                        instance_count,
+                        first_vertex,
+                        first_instance,
+                    } => {
+                        // SAFETY: counts match the title draw kept for this overlay pass.
+                        unsafe {
+                            e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                                prim,
+                                first_vertex as usize,
+                                vertex_count as usize,
+                                instance_count as usize,
+                                first_instance as usize,
+                            );
+                        }
+                    }
+                    DrawCall::Indexed {
+                        index_count,
+                        instance_count,
+                        first_index,
+                        base_vertex,
+                        first_instance,
+                        wide,
+                    } => {
+                        let Some((ib, title)) = d.index_buffer else {
+                            continue;
+                        };
+                        let width = if wide { 4 } else { 2 };
+                        let off = title as usize - ib.base as usize + first_index as usize * width;
+                        // SAFETY: live index buffer holding index_count indices at off.
+                        unsafe {
+                            e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                                prim,
+                                index_count as usize,
+                                if wide { MTLIndexType::UInt32 } else { MTLIndexType::UInt16 },
+                                &ib.buf,
+                                off,
+                                instance_count as usize,
+                                base_vertex as isize,
+                                first_instance as usize,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        e.endEncoding();
+        crate::wire_overlay::note_cover(cover);
+        crate::wire_overlay::note_draws(items.len() as u64);
         Ok(())
     }
 }
@@ -19018,6 +19204,8 @@ mod render_target_tests {
             raster: Raster::default(),
             conservative: false,
             conservative_dilate: None,
+            wire_overlay: None,
+            scene_wire: false,
             stencil: false,
             targetless: false,
             mesh: None,
@@ -19297,13 +19485,28 @@ mod render_target_tests {
         REFUSE_DEPTH_STATE.with(|r| r.set(true));
         let made = metal.finish_render(
             &desc,
-            CompiledRender { pso: pso.clone(), mesh: None, conservative_dilate: None },
+            CompiledRender {
+                pso: pso.clone(),
+                mesh: None,
+                conservative_dilate: None,
+                wire_overlay: None,
+                scene_wire: false,
+            },
         );
         REFUSE_DEPTH_STATE.with(|r| r.set(false));
         assert!(made.is_err(), "a pipeline without its depth state must not be made");
         assert!(
             metal
-                .finish_render(&desc, CompiledRender { pso, mesh: None, conservative_dilate: None })
+                .finish_render(
+                    &desc,
+                    CompiledRender {
+                        pso,
+                        mesh: None,
+                        conservative_dilate: None,
+                        wire_overlay: None,
+                        scene_wire: false,
+                    },
+                )
                 .unwrap()
                 .depth
                 .is_some()

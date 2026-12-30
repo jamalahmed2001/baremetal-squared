@@ -661,6 +661,8 @@ super::switches! {
         "Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all";
     TRACE_RESIDENCY: Bool = "off", Metal, Diagnostic, Number,
         "Times residency-set calls and commits; logs calls over 50 ms and a summary once a second";
+    WIRE_OVERLAY: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: redraw conservative G-buffer wire/string-light draws at MetalFX output size with coverage AA so thin lines stay solid after the upscale";
 
     // Shader
     DEBUG_MISSING: Bool = "off", Shader, Diagnostic, Set,

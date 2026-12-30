@@ -17,6 +17,8 @@ mod dense;
 #[cfg(target_os = "macos")]
 pub(crate) mod conservative_dilate;
 #[cfg(target_os = "macos")]
+pub(crate) mod wire_overlay;
+#[cfg(target_os = "macos")]
 pub(crate) mod detile;
 #[cfg(target_os = "macos")]
 pub(crate) mod encode_parallel;

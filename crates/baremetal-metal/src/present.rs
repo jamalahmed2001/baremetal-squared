@@ -517,6 +517,7 @@ impl PresentBackend for Metal {
         // A hidden window shows nothing; a drawable asked for already is still taken below.
         if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && surface.pending.get() == 0 {
             surface.frames.set(surface.frames.get() + 1);
+            crate::wire_overlay::presented();
             if counting_green() {
                 surface.green.borrow_mut().presented();
             }
@@ -526,6 +527,7 @@ impl PresentBackend for Metal {
         let hold = HOLD_PREVIOUS_COMPLETE.swap(false, Ordering::Relaxed);
         if should_hold_previous_complete(hold, surface.frames.get(), surface.pending.get()) {
             surface.frames.set(surface.frames.get() + 1);
+            crate::wire_overlay::presented();
             if counting_green() {
                 surface.green.borrow_mut().presented();
             }
@@ -551,6 +553,7 @@ impl PresentBackend for Metal {
                     surface.green.borrow_mut().presented();
                 }
                 surface.frames.set(surface.frames.get() + 1);
+                crate::wire_overlay::presented();
                 return Ok(true);
             };
             let target = drawable.texture();
@@ -624,6 +627,7 @@ impl PresentBackend for Metal {
             }
             *surface.last.borrow_mut() = Some(target);
             surface.frames.set(surface.frames.get() + 1);
+            crate::wire_overlay::presented();
             Ok(true)
         })
     }
@@ -915,6 +919,7 @@ impl Metal {
         crate::mtl4::note_mtl4_commit_count();
         *surface.last.borrow_mut() = Some(target.clone());
         surface.frames.set(surface.frames.get() + 1);
+        crate::wire_overlay::presented();
         Ok(Some(true))
     }
 
