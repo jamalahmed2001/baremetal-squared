@@ -299,6 +299,8 @@ mod predicate_tests;
 #[cfg(test)]
 mod rcp_fast_tests;
 #[cfg(test)]
+mod apple9_fast_shader_tests;
+#[cfg(test)]
 mod agx_fp16_sat_tests;
 #[cfg(test)]
 mod conservative_hiz_tests;
@@ -381,6 +383,11 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_SHADER_REMAT_V3",
     "BAREMETAL_SHADER_REMAT_CAP",
     "BAREMETAL_F16_PACKED",
+    "BAREMETAL_F16_LEAN",
+    "BAREMETAL_FAST_MINMAX",
+    "BAREMETAL_FAST_LEGACY_MUL",
+    "BAREMETAL_SHADER_CLEAN",
+    "BAREMETAL_SHADER_CLEAN_PASSES",
     "BAREMETAL_CVT_LEAN",
     "BAREMETAL_AGX_FP16_SAT",
     "BAREMETAL_VRT1_FLIP_FACING",
@@ -896,6 +903,36 @@ impl BarrierFence {
     }
 }
 
+/// Apple9-safe exact clean-up passes [`Options::shader_clean`] can ask for.
+pub mod clean {
+    /// Instructions without an effect that nothing reads are left out.
+    pub const DEAD: u32 = super::bitcode::opt::DEAD;
+    /// Integer constants folded; identities give their operand.
+    pub const FOLD: u32 = super::bitcode::opt::FOLD;
+    /// One instruction for one value.
+    pub const REUSE: u32 = super::bitcode::opt::REUSE;
+    /// What a branch taken says about its condition.
+    pub const FACTS: u32 = super::bitcode::opt::FACTS;
+    /// One read for one place within a block while nothing is stored.
+    pub const LOADS: u32 = super::bitcode::opt::LOADS;
+    /// Passes that exist here with WinMac SHADER_CLEAN semantics (NEED/MEET/TABLES absent).
+    pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+    /// Default when `BAREMETAL_SHADER_CLEAN=1` names no mask.
+    pub const ALL: u32 = MODULE;
+}
+
+/// `BAREMETAL_SHADER_CLEAN` / `BAREMETAL_SHADER_CLEAN_PASSES`: 0 unless on is `1`.
+pub fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
+    if on.map(str::trim) != Some("1") {
+        return 0;
+    }
+    let mask = passes.map(str::trim).and_then(|v| match v.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    });
+    mask.map_or(clean::ALL, |m| m & clean::ALL)
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
@@ -989,6 +1026,14 @@ pub struct Options {
     /// and narrowed to a half (#708). The module then declares native 16-bit types. Off by
     /// default; the native host sets it from `BAREMETAL_NATIVE_F16=1`.
     pub native_f16: bool,
+    /// Shorter exact f16 RNE narrowing (`lower::f16_lean`; `BAREMETAL_F16_LEAN=1`). Off by default.
+    pub f16_lean: bool,
+    /// Float min/max/med3 as plain DXIL FMin/FMax (`BAREMETAL_FAST_MINMAX=1`). Off by default.
+    pub fast_minmax: bool,
+    /// Legacy float mul/mad/mac as plain fmul/FMad (`BAREMETAL_FAST_LEGACY_MUL=1`). Off by default.
+    pub fast_legacy_mul: bool,
+    /// Exact bitcode clean-up passes (`clean`; `BAREMETAL_SHADER_CLEAN=1`). Off by default.
+    pub shader_clean: u32,
     /// `BAREMETAL_RCP_FAST=1` (native Metal host, port of zverdvd `68f0d31ad`): console
     /// reciprocals (`v_rcp_f32`, `v_rcp_iflag_f32`, 1 ULP on GFX10) emit `fdiv arcp` instead of
     /// exact division, keeping infinities, NaNs and signed zero. Compute and pixel stages only:
@@ -1074,6 +1119,10 @@ impl Default for Options {
             native_wave32: false,
             zero_copy_memory: false,
             native_f16: false,
+            f16_lean: false,
+            fast_minmax: false,
+            fast_legacy_mul: false,
+            shader_clean: 0,
             rcp_fast: false,
             min_gather_samples: false,
             rect_list: false,
@@ -1647,6 +1696,7 @@ fn emit_kept(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
+    let _clean = shader::CleanScope::new(options.shader_clean);
     // Fail fast on provably irrecoverable sampler-dword data reads BEFORE running expensive
     // `SHADER_OPT` (bit 512), paired-wave, or multi-round lockstep retry passes.
     if !options.sampler_words

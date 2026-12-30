@@ -41,6 +41,7 @@ mod early_depth;
 #[cfg(test)]
 mod early_depth_tests;
 mod fast_float;
+mod f16_lean;
 mod shader_opt;
 mod native32;
 mod builder;
@@ -415,6 +416,7 @@ fn lower_program(parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOut
 fn lower_program_with(
     parts: &Parts, guessed: bool, flow: Flow, keep: Option<&KeptOutputs>, options: super::Options,
 ) -> Result<Lowered, ShaderError> {
+    let _clean = super::shader::CleanScope::new(options.shader_clean);
     let mut bad = HashMap::new();
     #[cfg(test)]
     PASSES.set(0);
@@ -461,6 +463,9 @@ fn lower_program_with(
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
         lower.native_f16 = options.native_f16;
+        lower.f16_lean = options.f16_lean;
+        lower.fast_minmax = options.fast_minmax;
+        lower.fast_legacy_mul = options.fast_legacy_mul;
         // Not where positions are made: depth and colour passes draw one surface by two
         // programs whose positions must agree to the last bit (port of zverdvd 68f0d31ad).
         lower.rcp_fast =
@@ -977,6 +982,12 @@ struct Lower<'a> {
     frame_seconds_at: Option<u32>,
     /// [`Options::native_f16`](super::Options).
     native_f16: bool,
+    /// [`Options::f16_lean`](super::Options): shorter exact f16 RNE narrowing.
+    f16_lean: bool,
+    /// [`Options::fast_minmax`](super::Options): direct DXIL FMin/FMax.
+    fast_minmax: bool,
+    /// [`Options::fast_legacy_mul`](super::Options): plain fmul/FMad for legacy ops.
+    fast_legacy_mul: bool,
     /// [`Options::rcp_fast`](super::Options), restricted to compute and pixel stages.
     rcp_fast: bool,
     /// [`Options::min_gather_samples`](super::Options).
@@ -1981,6 +1992,9 @@ impl<'a> Lower<'a> {
             uses_hw_rt: false,
             frame_seconds_at: None,
             native_f16: false,
+            f16_lean: false,
+            fast_minmax: false,
+            fast_legacy_mul: false,
             rcp_fast: false,
             min_gather_samples: false,
             half_outputs: half_outputs(&x.native.io),
@@ -5752,6 +5766,9 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if self.fast_minmax {
+            return self.binary(if max { 35 } else { 36 }, a, b);
+        }
         if let Some(result) = self.known_max_min(max, a, b) {
             return result;
         }
@@ -6045,6 +6062,9 @@ impl<'a> Lower<'a> {
     // shortcut: rounding toward +-infinity, or a mode not known at this
     // point (paths that set it differently join), rounds to nearest even.
     fn narrow16(&mut self, f: V) -> V {
+        if self.f16_lean && self.mode16 == Some(0) {
+            return self.narrow16_rne(f);
+        }
         let rtz = self.mode16 == Some(3);
         let c = self.cur;
         let x = self.as_int(f);
@@ -6175,6 +6195,9 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if self.fast_minmax {
+            return self.med3_fast_minmax(a, b, third);
+        }
         let c = self.cur;
         let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
         let lo = self.max_min_flushed(false, a, b);
@@ -6282,6 +6305,9 @@ impl<'a> Lower<'a> {
     /// (`semantics_tests` guesses it does, as measured for `v_mul_legacy_f32`); this flushes
     /// zero-exponent factors to 0 via the exponent bits (#323).
     fn legacy_fma(&mut self, a: V, b: V, cc: V) -> V {
+        if self.fast_legacy_mul {
+            return self.fmad(a, b, cc);
+        }
         let c = self.cur;
         let zero = self.s.m.f32(0);
         let z = self.either_zero_or_denormal(a, b);
@@ -6292,6 +6318,9 @@ impl<'a> Lower<'a> {
 
     /// `0 × anything = 0`, as in D3D9 (denormals read as zero via exponent bits).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        if self.fast_legacy_mul {
+            return self.s.m.bin(self.cur, Bin::Mul, a, b);
+        }
         if let Some(result) = self.known_legacy_mul(a, b) {
             return result;
         }

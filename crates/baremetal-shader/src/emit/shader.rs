@@ -5,6 +5,26 @@
 use super::bitcode::{Attr, Md, Module, Ty, Uses, V, pred};
 use super::container::{self, Binding, Psv, SigElement};
 
+thread_local! {
+    /// Clean-up passes [`Shader::new`] gives programs while a [`CleanScope`] is live.
+    static CLEAN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets [`Options::shader_clean`](super::Options) passes for shaders this thread makes.
+pub(crate) struct CleanScope(u32);
+
+impl CleanScope {
+    pub(crate) fn new(passes: u32) -> Self {
+        CleanScope(CLEAN.with(|c| c.replace(passes & super::clean::MODULE)))
+    }
+}
+
+impl Drop for CleanScope {
+    fn drop(&mut self) {
+        CLEAN.with(|c| c.set(self.0));
+    }
+}
+
 /// Pass mask used by `finish()` / `opt` tests.
 pub(super) const FINISH_PASSES: u32 = super::bitcode::opt::MODULE
     | super::bitcode::opt::REMAT
@@ -210,6 +230,8 @@ pub(crate) struct Shader {
     /// Group-shared dwords for exchanges between host waves (`xchg`).
     pub xchg_dwords: u32,
     xchg: Option<V>,
+    /// Exact clean-up passes from the thread's [`CleanScope`] when made.
+    pub clean: u32,
     main: V,
     pub entry: usize,
 }
@@ -278,6 +300,7 @@ impl Shader {
             lds: None,
             xchg_dwords: 0,
             xchg: None,
+            clean: CLEAN.with(std::cell::Cell::get),
             main,
             entry,
         }
@@ -688,7 +711,7 @@ impl Shader {
             crate::HwStage::Ps
         } else {
             crate::HwStage::Cs
-        });
+        }) | self.clean;
         if opt_passes != 0 {
             if opt_passes == super::bitcode::opt::RT_DIET {
                 let _ = self.m.rt_diet();

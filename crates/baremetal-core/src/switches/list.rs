@@ -673,6 +673,12 @@ super::switches! {
         "Path to dxil.dll for the DXIL validator; default is the newest Windows Kits copy (Windows host only)";
     EXPORT_INTERLEAVED: Bool = "off", Shader, Diagnostic, Set,
         "Emits each pixel export store right after its value (the old order) to compare pictures";
+    F16_LEAN: Bool = "off", Shader, Experimental, Number,
+        "1: shorter exact f16 RNE narrowing by f32 addition (WinMac F16_LEAN); same bits as the default exact form; in the shader cache key";
+    FAST_LEGACY_MUL: Bool = "off", Shader, Experimental, Number,
+        "1: legacy float mul/mad/mac lower directly to plain fmul/FMad without the D3D9 zero-factor guard; in the shader cache key";
+    FAST_MINMAX: Bool = "off", Shader, Experimental, Number,
+        "1: float min/max/med3 lower directly to DXIL FMin/FMax without bitcast denormal flushes or signed-zero fix-ups; in the shader cache key";
     GUESS_VERTEX_CONSTANT_TAIL: Bool = "on", Shader, KillSwitch, Number,
         "Extends a guessed vertex shader's trailing root constants through consecutive scalar inputs";
     LDS_BOUNDS: Bool = "off", Shader, Experimental, Number,
@@ -691,6 +697,10 @@ super::switches! {
         "Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value";
     PROVE_MESH_SPILL_COPIES: Bool = "on", Shader, KillSwitch, Number,
         "Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08)";
+    SHADER_CLEAN: Bool = "off", Shader, Experimental, OnlyOne,
+        "1: translated modules get the Apple9-safe exact clean-up passes (DEAD|FOLD|REUSE|FACTS|LOADS); SHADER_CLEAN_PASSES may name a mask; in the shader cache key";
+    SHADER_CLEAN_PASSES: Int = "unset", Shader, Experimental, Value,
+        "With SHADER_CLEAN=1: decimal or 0x hex mask of clean passes (1 dead, 2 fold, 4 reuse, 8 facts, 16 loads); unset runs every Apple9-safe pass";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "1024", Shader, Experimental, Value,
