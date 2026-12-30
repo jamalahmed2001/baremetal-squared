@@ -35,10 +35,11 @@ use std::time::{Duration, Instant};
 /// the history is dropped.
 pub const STALL: Duration = Duration::from_millis(250);
 
-/// Default raw frame interval limit (42 ms = ~23.8 raw FPS) above which interpolation auto-bypasses:
-/// keeps frame generation crisp once raw frame times drop under 42 ms, while slow frames and
-/// loading/hitch stalls (> 42 ms) fail closed and re-arm after [`SLOW_REARM_FRAMES`] consecutive
-/// eligible frames. Override via `BAREMETAL_INTERP_MAX_MS` (clamped to 20..=200 ms).
+/// Default raw frame interval limit (42 ms = ~23.8 raw FPS) above which interpolation auto-bypasses
+/// the midpoint. With `BAREMETAL_INTERP_RESET_FIX=1`, mere hitches keep MetalFX history and only
+/// gaps over [`STALL`] reset; unset keeps today's always-reset path. Re-arms after
+/// [`SLOW_REARM_FRAMES`] consecutive eligible frames. Override via `BAREMETAL_INTERP_MAX_MS`
+/// (clamped to 20..=200 ms).
 pub const SLOW_FRAME: Duration = Duration::from_millis(42);
 
 /// Resolve the configured slow-frame bypass limit from `BAREMETAL_INTERP_MAX_MS` (default 42 ms).
@@ -181,7 +182,8 @@ pub enum Step {
     /// Keep this picture as the previous one; encode nothing.
     Keep,
     /// Raw frame time exceeded [`SLOW_FRAME`] or is waiting for [`SLOW_REARM_FRAMES`] good
-    /// frames to re-arm: do not emit an interpolated frame and reset on the next eligible encode.
+    /// frames to re-arm: do not emit an interpolated frame. History reset depends on
+    /// `BAREMETAL_INTERP_RESET_FIX` (see [`SLOW_FRAME`]).
     Bypass,
     /// Encode the picture between the previous one and this one, then keep this one.
     Encode {
@@ -200,7 +202,7 @@ pub enum Step {
 pub enum ResetReason {
     /// First picture, or presented size / format / input geometry changed.
     Picture,
-    /// Raw frame over the slow limit, or still in slow re-arm hysteresis.
+    /// Slow-path history drop: mere hitch (fix off) or gap over [`STALL`] (always).
     Slow,
     /// No real depth/motion inputs for this frame.
     NoInputs,
@@ -327,6 +329,8 @@ pub struct PresentPair {
     /// frames <= `slow_frame` arrive.
     slow_bypass: bool,
     good_since_slow: u32,
+    /// `BAREMETAL_INTERP_RESET_FIX`: keep history across mere slow hitches (stalls still reset).
+    keep_history_on_mere_slow: bool,
     pub counters: Counters,
 }
 
@@ -345,12 +349,24 @@ impl PresentPair {
             reset_next: true,
             slow_bypass: false,
             good_since_slow: 0,
+            keep_history_on_mere_slow: baremetal_core::switches::INTERP_RESET_FIX.on(),
             counters: Counters::default(),
         }
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// Whether mere slow hitches keep MetalFX history (`BAREMETAL_INTERP_RESET_FIX`).
+    pub fn keeps_history_on_mere_slow(&self) -> bool {
+        self.keep_history_on_mere_slow
+    }
+
+    /// Tests pin the fix without mutating process environment.
+    #[cfg(test)]
+    pub fn set_interp_reset_fix_for_test(&mut self, on: bool) {
+        self.keep_history_on_mere_slow = on;
     }
 
     /// A real frame showing `picture` is presented at `now`.
@@ -382,25 +398,34 @@ impl PresentPair {
         }
         let gap = gap.unwrap_or_default();
         if gap > self.slow_frame {
+            // Stall (pause/load) always drops history; a mere hitch only does when the fix is off.
             if gap > STALL {
                 self.counters.stalls += 1;
+                self.arm_reset(ResetReason::Slow);
+            } else if !self.keep_history_on_mere_slow {
+                self.arm_reset(ResetReason::Slow);
             }
             self.pace.clear();
             self.slow_bypass = true;
             self.good_since_slow = 0;
-            self.arm_reset(ResetReason::Slow);
             self.counters.skipped_slow += 1;
             return Step::Bypass;
         }
         if self.slow_bypass {
             self.good_since_slow += 1;
             if self.good_since_slow < SLOW_REARM_FRAMES {
-                self.arm_reset(ResetReason::Slow);
+                if !self.keep_history_on_mere_slow {
+                    self.arm_reset(ResetReason::Slow);
+                }
                 self.counters.skipped_slow += 1;
                 return Step::Bypass;
             }
             self.slow_bypass = false;
             self.good_since_slow = 0;
+            // Fix on: hold midpoints for warm-up without discarding MetalFX history.
+            if self.keep_history_on_mere_slow && !self.reset_next {
+                self.since_reset = 0;
+            }
         }
         let reset = std::mem::take(&mut self.reset_next);
         self.since_reset = if reset {
@@ -902,6 +927,113 @@ mod latency_bound_tests {
                 ..
             }
         ));
+    }
+
+    /// Fix on: mere hitch (>SLOW_FRAME, <=STALL) bypasses without bumping `resets` / `reset_slow`.
+    #[test]
+    fn interp_reset_mere_slow_hitch_keeps_history_when_fix_on() {
+        let mut pair = PresentPair::with_slow_frame(Mode::On, SLOW_FRAME);
+        pair.set_interp_reset_fix_for_test(true);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 33, 66, 108] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        let resets_before = pair.counters.resets;
+        assert_eq!(pair.real_frame(t + ms(151), pic), Step::Bypass);
+        assert_eq!(pair.real_frame(t + ms(187), pic), Step::Bypass);
+        match pair.real_frame(t + ms(223), pic) {
+            Step::Encode {
+                reset: false,
+                ready: None,
+                ..
+            } => {}
+            other => panic!("mere slow rearm with fix on must keep history, got {other:?}"),
+        }
+        assert_eq!(pair.counters.skipped_slow, 2);
+        assert_eq!(pair.counters.reset_slow, 0);
+        assert_eq!(pair.counters.resets, resets_before);
+        assert_eq!(pair.counters.stalls, 0);
+        assert_eq!(pair.counters.cuts, 0);
+    }
+
+    /// Fix on: a genuine cut still arms a history reset (fail closed).
+    #[test]
+    fn interp_reset_genuine_cut_still_resets_when_fix_on() {
+        let mut pair = PresentPair::with_slow_frame(Mode::On, SLOW_FRAME);
+        pair.set_interp_reset_fix_for_test(true);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 33, 66, 108] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        let before = pair.counters.resets;
+        pair.cut();
+        assert_eq!(pair.counters.cuts, 1);
+        assert_eq!(pair.counters.resets, before + 1);
+        match pair.real_frame(t + ms(141), pic) {
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            } => {}
+            other => panic!("cut with fix on must still reset, got {other:?}"),
+        }
+        assert_eq!(pair.counters.reset_cut, 1);
+        // Stall (>STALL) also still resets under the fix.
+        let after_cut = pair.counters.resets;
+        assert_eq!(
+            pair.real_frame(t + ms(141) + STALL + ms(1), pic),
+            Step::Bypass
+        );
+        assert_eq!(pair.counters.stalls, 1);
+        assert_eq!(pair.counters.reset_slow, 1);
+        assert_eq!(pair.counters.resets, after_cut + 1);
+    }
+
+    /// Fix unset: mere hitch still arms reset (today's path, bit-for-bit).
+    #[test]
+    fn interp_reset_mere_slow_still_resets_when_fix_unset() {
+        let mut pair = PresentPair::with_slow_frame(Mode::On, SLOW_FRAME);
+        pair.set_interp_reset_fix_for_test(false);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 33, 66, 108] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        let resets_before = pair.counters.resets;
+        assert_eq!(pair.real_frame(t + ms(151), pic), Step::Bypass);
+        assert_eq!(pair.real_frame(t + ms(187), pic), Step::Bypass);
+        match pair.real_frame(t + ms(223), pic) {
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            } => {}
+            other => panic!("mere slow rearm with fix off must reset, got {other:?}"),
+        }
+        assert_eq!(pair.counters.skipped_slow, 2);
+        assert!(pair.counters.reset_slow >= 1);
+        assert_eq!(pair.counters.resets, resets_before + 1);
+        assert_eq!(pair.counters.cuts, 0);
     }
 
     /// Each reason counter increments only from its own arm_reset / cut / hole site.

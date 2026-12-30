@@ -611,6 +611,8 @@ super::switches! {
         "Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16)";
     HAZARD_UNTRACKED: Bool = "off", Metal, Experimental, OnlyOne,
         "Creates buffers and textures Untracked and uses barrier-only fence waves so independent passes can overlap";
+    INTERP_RESET_FIX: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: keep MetalFX interp history across mere slow hitches (>SLOW_FRAME, <=STALL); stalls, cuts, size and holes still reset (#153)";
     METAL_ASYNC_RESIDENCY: Bool = "off", Metal, Experimental, OnlyOne,
         "1: publish dirty heap residency-set commits on a background worker (caller waits; off = sync publish)";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
