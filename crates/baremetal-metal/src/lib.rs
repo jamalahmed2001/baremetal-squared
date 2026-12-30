@@ -10,6 +10,8 @@ mod archive;
 pub use archive::{archive_counts, compile_cpu_time, is_compiler_crash, save_pipeline_archives};
 #[cfg(any(target_os = "macos", test))]
 mod residency;
+#[cfg(target_os = "macos")]
+mod winmac_mem;
 #[cfg(any(target_os = "macos", test))]
 mod dense;
 #[cfg(target_os = "macos")]
