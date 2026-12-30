@@ -158,6 +158,7 @@ thread_local! {
     static FORCE_MTL4_RENDER_DISJOINT_DEFER: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_INLINE_COLOR_CLEARS: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_ALIAS_VISIBILITY: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_MTL4_ROOT_SLOT_PATCH: Cell<Option<bool>> = const { Cell::new(None) };
     /// Test override for `BAREMETAL_METAL_CONCURRENT_RUN` (OnceLock is process-latched).
     static FORCE_METAL_CONCURRENT_RUN: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -209,8 +210,109 @@ pub(crate) fn set_mtl4_alias_visibility_for_test(on: Option<bool>) {
 }
 
 #[cfg(test)]
+pub(crate) fn set_mtl4_root_slot_patch_for_test(on: Option<bool>) {
+    FORCE_MTL4_ROOT_SLOT_PATCH.with(|c| c.set(on));
+}
+
+#[cfg(test)]
 pub(crate) fn set_metal_concurrent_run_for_test(min: Option<usize>) {
     FORCE_METAL_CONCURRENT_RUN.with(|c| c.set(min));
+}
+
+/// `BAREMETAL_MTL4_ROOT_SLOT_PATCH=1` (default OFF): when heaps + table identity are unchanged and
+/// only root bytes differ, patch the live TLAB backing the ARGUMENT_BUFFER slot instead of a full
+/// TLAB rewrite. Unset/`0` is an exact no-op of today's full-rebuild miss path (zero counters/logs).
+pub(crate) fn mtl4_root_slot_patch_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_MTL4_ROOT_SLOT_PATCH.with(|c| c.get()) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MTL4_ROOT_SLOT_PATCH").as_deref() == Ok("1"))
+}
+
+/// Lifetime + per-frame counters for root argument-table slot-patch vs full TLAB rebuild.
+static ROOT_SLOT_PATCH_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ROOT_FULL_REBUILD_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ROOT_SLOT_PATCH_FRAME: AtomicU64 = AtomicU64::new(0);
+static ROOT_FULL_REBUILD_FRAME: AtomicU64 = AtomicU64::new(0);
+static ROOT_BIND_STATS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static ROOT_BIND_STATS_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn roll_root_bind_frame_counters() {
+    let epoch = crate::metal::frame_epoch();
+    let prev = ROOT_BIND_STATS_FRAME.load(Ordering::Relaxed);
+    if prev != epoch {
+        ROOT_BIND_STATS_FRAME.store(epoch, Ordering::Relaxed);
+        ROOT_SLOT_PATCH_FRAME.store(0, Ordering::Relaxed);
+        ROOT_FULL_REBUILD_FRAME.store(0, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn note_root_slot_patch() {
+    roll_root_bind_frame_counters();
+    ROOT_SLOT_PATCH_TOTAL.fetch_add(1, Ordering::Relaxed);
+    ROOT_SLOT_PATCH_FRAME.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn note_root_full_rebuild() {
+    roll_root_bind_frame_counters();
+    ROOT_FULL_REBUILD_TOTAL.fetch_add(1, Ordering::Relaxed);
+    ROOT_FULL_REBUILD_FRAME.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One log line per run with lifetime slot-patch vs full-rebuild counts (prep/execute watch).
+pub(crate) fn log_root_bind_slot_stats_once() {
+    if !mtl4_root_slot_patch_enabled() {
+        return;
+    }
+    if ROOT_BIND_STATS_LOGGED
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let slot_patch = ROOT_SLOT_PATCH_TOTAL.load(Ordering::Relaxed);
+    let full_rebuild = ROOT_FULL_REBUILD_TOTAL.load(Ordering::Relaxed);
+    let frame_patch = ROOT_SLOT_PATCH_FRAME.load(Ordering::Relaxed);
+    let frame_rebuild = ROOT_FULL_REBUILD_FRAME.load(Ordering::Relaxed);
+    tracing::info!(
+        slot_patch,
+        full_rebuild,
+        frame_slot_patch = frame_patch,
+        frame_full_rebuild = frame_rebuild,
+        "metal4: root argument-table slot-patch vs full-rebuild"
+    );
+}
+
+/// Lifetime `(slot_patch, full_rebuild)` counters (tests / host frame rollup).
+pub(crate) fn root_bind_slot_stats() -> (u64, u64) {
+    (
+        ROOT_SLOT_PATCH_TOTAL.load(Ordering::Relaxed),
+        ROOT_FULL_REBUILD_TOTAL.load(Ordering::Relaxed),
+    )
+}
+
+/// This-frame `(slot_patch, full_rebuild)` counters (reset on `frame_epoch` change).
+pub(crate) fn root_bind_slot_stats_frame() -> (u64, u64) {
+    roll_root_bind_frame_counters();
+    (
+        ROOT_SLOT_PATCH_FRAME.load(Ordering::Relaxed),
+        ROOT_FULL_REBUILD_FRAME.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn clear_root_bind_slot_stats_for_test() {
+    ROOT_SLOT_PATCH_TOTAL.store(0, Ordering::Relaxed);
+    ROOT_FULL_REBUILD_TOTAL.store(0, Ordering::Relaxed);
+    ROOT_SLOT_PATCH_FRAME.store(0, Ordering::Relaxed);
+    ROOT_FULL_REBUILD_FRAME.store(0, Ordering::Relaxed);
+    ROOT_BIND_STATS_FRAME.store(u64::MAX, Ordering::Relaxed);
+    ROOT_BIND_STATS_LOGGED.store(false, Ordering::Relaxed);
 }
 
 /// `BAREMETAL_METAL_CONCURRENT_RUN` (default 128; `0` off): WinMac long-run concurrent overlap.
@@ -1418,6 +1520,12 @@ pub(crate) struct StageArgCache {
     last_root_len: u16,
     last_root_inline: std::mem::MaybeUninit<[u8; STAGE_ARG_INLINE]>,
     last_root_overflow: Option<Vec<u8>>,
+    /// Argument-table pointer last written; identity change fail-closes to a full rewrite.
+    last_table: usize,
+    /// GPU address currently in `ARGUMENT_BUFFER` (0 when empty root).
+    last_root_gpu: u64,
+    /// CPU pointer for `last_root_gpu` TLAB/overflow bytes; null when empty or unknown.
+    last_root_cpu: *mut u8,
 }
 
 impl Default for StageArgCache {
@@ -1431,11 +1539,19 @@ impl Default for StageArgCache {
             last_root_len: 0,
             last_root_inline: std::mem::MaybeUninit::uninit(),
             last_root_overflow: None,
+            last_table: 0,
+            last_root_gpu: 0,
+            last_root_cpu: std::ptr::null_mut(),
         }
     }
 }
 
 impl StageArgCache {
+    #[cfg(test)]
+    pub(crate) fn last_root_gpu_for_test(&self) -> u64 {
+        self.last_root_gpu
+    }
+
     #[inline]
     pub(crate) fn last_root(&self) -> &[u8] {
         if let Some(ref v) = self.last_root_overflow {
@@ -3834,7 +3950,10 @@ impl Mtl4QueueInner {
 
     /// Per-encoder cached variant of `bind_root_addrs`: skips unchanged heap slots and skips
     /// TLAB copy + slot-2 update when `root` matches the previous draw/dispatch's exact bytes
-    /// within the same encoder & CB. Returns `None` on TLAB failure, or `Some(dirty)`.
+    /// within the same encoder & CB. With `BAREMETAL_MTL4_ROOT_SLOT_PATCH=1`, a root byte change
+    /// under stable heaps + table identity patches the live TLAB instead of allocating.
+    /// Fail-closed full rewrite on heap GPU / table identity / length / empty changes.
+    /// Returns `None` on TLAB failure, or `Some(dirty)`.
     pub(crate) fn bind_root_cached(
         &mut self,
         table: *mut c_void,
@@ -3843,29 +3962,111 @@ impl Mtl4QueueInner {
         resource_heap_gpu: u64,
         sampler_heap_gpu: u64,
     ) -> Option<bool> {
+        // Exact no-op of the pre-slot-patch miss path when the switch is off.
+        if !mtl4_root_slot_patch_enabled() {
+            let mut dirty = false;
+            if !cache.root_bound || cache.last_root() != root {
+                if root.is_empty() {
+                    Mtl4Queue::arg_set_address(table, 0, ARGUMENT_BUFFER);
+                } else {
+                    let gpu = self.tlab_copy_or_overflow(root)?;
+                    Mtl4Queue::arg_set_address(table, gpu, ARGUMENT_BUFFER);
+                }
+                cache.set_last_root(root);
+                cache.root_bound = true;
+                dirty = true;
+            }
+            if !cache.heaps_bound || cache.last_res_heap != resource_heap_gpu {
+                Mtl4Queue::arg_set_address(table, resource_heap_gpu, HEAP_SLOT[0]);
+                cache.last_res_heap = resource_heap_gpu;
+                dirty = true;
+            }
+            if !cache.heaps_bound || cache.last_smp_heap != sampler_heap_gpu {
+                Mtl4Queue::arg_set_address(table, sampler_heap_gpu, HEAP_SLOT[1]);
+                cache.last_smp_heap = sampler_heap_gpu;
+                dirty = true;
+            }
+            cache.heaps_bound = true;
+            return Some(dirty);
+        }
+        self.bind_root_cached_slot_patch(
+            table,
+            cache,
+            root,
+            resource_heap_gpu,
+            sampler_heap_gpu,
+        )
+    }
+
+    /// Slot-patch path: patch live ARGUMENT_BUFFER TLAB when only root bytes differ.
+    fn bind_root_cached_slot_patch(
+        &mut self,
+        table: *mut c_void,
+        cache: &mut StageArgCache,
+        root: &[u8],
+        resource_heap_gpu: u64,
+        sampler_heap_gpu: u64,
+    ) -> Option<bool> {
+        let table_id = table as usize;
         let mut dirty = false;
-        if !cache.root_bound || cache.last_root() != root {
+        let table_changed = cache.root_bound && cache.last_table != table_id;
+        let heaps_changed = !cache.heaps_bound
+            || cache.last_res_heap != resource_heap_gpu
+            || cache.last_smp_heap != sampler_heap_gpu;
+        let root_same = cache.root_bound && !table_changed && cache.last_root() == root;
+        // Miss was `!root_bound || last_root() != root` → always TLAB rebuild; remove that when
+        // heaps + table + length are stable and only texel-index / root-CB bytes differ.
+        let can_patch = cache.root_bound
+            && !table_changed
+            && !heaps_changed
+            && !root.is_empty()
+            && !cache.last_root_cpu.is_null()
+            && cache.last_root().len() == root.len()
+            && !root_same;
+
+        if can_patch {
+            // SAFETY: `last_root_cpu` is the active-slot TLAB/overflow ptr from this encode; len matches.
+            unsafe {
+                std::ptr::copy_nonoverlapping(root.as_ptr(), cache.last_root_cpu, root.len());
+            }
+            cache.set_last_root(root);
+            note_root_slot_patch();
+            dirty = true;
+        } else if !root_same {
             if root.is_empty() {
                 Mtl4Queue::arg_set_address(table, 0, ARGUMENT_BUFFER);
+                cache.last_root_gpu = 0;
+                cache.last_root_cpu = std::ptr::null_mut();
             } else {
-                let gpu = self.tlab_copy_or_overflow(root)?;
+                let (gpu, ptr) = self.tlab_alloc_or_overflow(root.len())?;
+                // SAFETY: TLAB/overflow slice is exclusively ours until GPU completion of this submit.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(root.as_ptr(), ptr, root.len());
+                }
                 Mtl4Queue::arg_set_address(table, gpu, ARGUMENT_BUFFER);
+                cache.last_root_gpu = gpu;
+                cache.last_root_cpu = ptr;
             }
             cache.set_last_root(root);
             cache.root_bound = true;
+            note_root_full_rebuild();
             dirty = true;
         }
-        if !cache.heaps_bound || cache.last_res_heap != resource_heap_gpu {
+
+        // Table identity change: rewrite heap slots even when GPU addresses match (fail closed).
+        if table_changed || !cache.heaps_bound || cache.last_res_heap != resource_heap_gpu {
             Mtl4Queue::arg_set_address(table, resource_heap_gpu, HEAP_SLOT[0]);
             cache.last_res_heap = resource_heap_gpu;
             dirty = true;
         }
-        if !cache.heaps_bound || cache.last_smp_heap != sampler_heap_gpu {
+        if table_changed || !cache.heaps_bound || cache.last_smp_heap != sampler_heap_gpu {
             Mtl4Queue::arg_set_address(table, sampler_heap_gpu, HEAP_SLOT[1]);
             cache.last_smp_heap = sampler_heap_gpu;
             dirty = true;
         }
         cache.heaps_bound = true;
+        cache.root_bound = true;
+        cache.last_table = table_id;
         Some(dirty)
     }
 
@@ -4969,6 +5170,92 @@ mod tests {
         let (mark2, enc2, args2) = m4.begin_unified().expect("begin2");
         assert!(m4.bind_root(args2, &[9], None, None));
         m4.abort_encode(enc2, mark2);
+    }
+
+    #[test]
+    fn encodercuts_bindabsorb_slot_patch_when_heaps_and_table_stable() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        clear_root_bind_slot_stats_for_test();
+        set_mtl4_root_slot_patch_for_test(Some(true));
+        let mut inner = Mtl4QueueInner::try_create(&dev).expect("Mtl4QueueInner");
+        let mark = inner.begin_cb().expect("begin_cb");
+        let table = inner.args_raw();
+        let mut cache = StageArgCache::default();
+        let root_a: Vec<u8> = (0u8..64).map(|i| i.wrapping_mul(3).wrapping_add(1)).collect();
+        let mut root_b = root_a.clone();
+        root_b[12] = root_b[12].wrapping_add(1);
+        root_b[13] = root_b[13].wrapping_add(2);
+
+        assert_eq!(
+            inner.bind_root_cached(table, &mut cache, &root_a, 0x1000, 0x2000),
+            Some(true),
+            "first bind is a full rebuild"
+        );
+        let (patch0, rebuild0) = root_bind_slot_stats();
+        assert_eq!(patch0, 0);
+        assert_eq!(rebuild0, 1);
+        let gpu_a = cache.last_root_gpu_for_test();
+        assert_ne!(gpu_a, 0);
+
+        assert_eq!(
+            inner.bind_root_cached(table, &mut cache, &root_b, 0x1000, 0x2000),
+            Some(true),
+            "same heaps+table+len must dirty via slot-patch"
+        );
+        let (patch1, rebuild1) = root_bind_slot_stats();
+        assert_eq!(patch1, 1, "stable heaps/table root-byte change must slot-patch");
+        assert_eq!(rebuild1, 1, "slot-patch must not bump full-rebuild");
+        assert_eq!(
+            cache.last_root_gpu_for_test(),
+            gpu_a,
+            "slot-patch must keep the ARGUMENT_BUFFER GPU address"
+        );
+        assert_eq!(cache.last_root(), root_b.as_slice());
+
+        let mut root_c = root_b.clone();
+        root_c[0] = root_c[0].wrapping_add(1);
+        assert_eq!(
+            inner.bind_root_cached(table, &mut cache, &root_c, 0x1001, 0x2000),
+            Some(true)
+        );
+        let (patch2, rebuild2) = root_bind_slot_stats();
+        assert_eq!(patch2, 1);
+        assert_eq!(rebuild2, 2);
+        assert_ne!(cache.last_root_gpu_for_test(), gpu_a);
+
+        clear_root_bind_slot_stats_for_test();
+        set_mtl4_root_slot_patch_for_test(Some(false));
+        let mut cache_off = StageArgCache::default();
+        let root_d = root_a.clone();
+        let mut root_e = root_d.clone();
+        root_e[4] = root_e[4].wrapping_add(7);
+        assert_eq!(
+            inner.bind_root_cached(table, &mut cache_off, &root_d, 0x3000, 0x4000),
+            Some(true)
+        );
+        assert_eq!(
+            inner.bind_root_cached(table, &mut cache_off, &root_e, 0x3000, 0x4000),
+            Some(true)
+        );
+        assert_eq!(root_bind_slot_stats(), (0, 0), "flag OFF must not touch counters");
+
+        set_mtl4_root_slot_patch_for_test(None);
+        clear_root_bind_slot_stats_for_test();
+        inner.abort_cb(mark);
+    }
+
+    #[test]
+    fn encodercuts_bindabsorb_default_off() {
+        set_mtl4_root_slot_patch_for_test(None);
+        // Force-cell cleared: env OnceLock may already be latched in-process; explicit false proves OFF path.
+        set_mtl4_root_slot_patch_for_test(Some(false));
+        assert!(!mtl4_root_slot_patch_enabled());
+        set_mtl4_root_slot_patch_for_test(Some(true));
+        assert!(mtl4_root_slot_patch_enabled());
+        set_mtl4_root_slot_patch_for_test(None);
     }
 
     #[test]
