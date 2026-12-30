@@ -973,4 +973,33 @@ mod tests {
         clear_view_heap_install();
         drop(slots);
     }
+
+    /// Lift stub weak-imports this symbol; KEEP must pin it against dead_strip.
+    #[test]
+    fn markslift_host_note_export_is_live_and_fail_closed() {
+        clear_view_heap_install();
+        assert_eq!(
+            KEEP_BAREMETAL_MARKS_NOTE as usize,
+            baremetal_marks_note as usize,
+            "KEEP must reference the exported note entry"
+        );
+        // Uninstalled → fail closed (0); install → note reaches the live bitmap.
+        assert_eq!(unsafe { baremetal_marks_note(0x6000_0020) }, 0);
+        let heap = 0x6000_0000u64;
+        let len = 32 * MARKS_SLOT_BYTES;
+        assert!(install_view_heap(heap, len));
+        let dest = heap + 4 * MARKS_SLOT_BYTES;
+        assert_eq!(unsafe { baremetal_marks_note(dest) }, 1);
+        assert_eq!(
+            consume_live_dirty_slots(heap, len, 0..32).expect("live"),
+            vec![4usize]
+        );
+        // Default stays off/verify (ScanOnly); active is operator opt-in.
+        assert_eq!(marks_mode_from_value(None), MarksMode::Off);
+        assert_eq!(
+            marks_submission(MarksMode::Off, &MarksSkipState::default()),
+            MarksSubmission::ScanOnly
+        );
+        clear_view_heap_install();
+    }
 }
