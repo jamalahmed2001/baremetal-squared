@@ -611,6 +611,8 @@ super::switches! {
         "Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16)";
     HAZARD_UNTRACKED: Bool = "off", Metal, Experimental, OnlyOne,
         "Creates buffers and textures Untracked and uses barrier-only fence waves so independent passes can overlap";
+    METAL_ASYNC_RESIDENCY: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: publish dirty heap residency-set commits on a background worker (caller waits; off = sync publish)";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
         "Folds full clears into the next draw pass when attachments and order match; works with PASSES_PER_BUFFER when clear and draw share a piece (#23, review by 2026-12-15)";
     METAL_STORE_ELIDE: Bool = "off", Metal, Experimental, OnlyOne,
@@ -619,6 +621,10 @@ super::switches! {
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 24 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
+    METAL_SERIAL_COMPUTE: Enum = "unset", Metal, Experimental, Value,
+        "0: opt out of serializing compute encoders (force concurrent); unset leaves CONCURRENT_COMPUTE alone";
+    METAL_TARGET_EVICT_ANY: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: sweep sticky-retired heap residency after ~300 idle frames so RT heaps stay bounded";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,

@@ -1030,6 +1030,8 @@ pub struct Heap {
     sticky_dead_deferred: Cell<bool>,
     /// Last `FRAME_EPOCH` in which dead sticky allocations were scanned for this heap.
     last_evict_frame: Cell<u64>,
+    /// Frame when sticky_retired first became non-zero (`BAREMETAL_METAL_TARGET_EVICT_ANY`).
+    target_evict_idle_since: Cell<u64>,
     /// Uses remaining before checking `allocatedSize() > threshold` for periodic sticky sweep.
     sweep_countdown: Cell<u32>,
     /// Override threshold in bytes for periodic sweep (0 = 70% of `recommendedMaxWorkingSetSize`).
@@ -1273,6 +1275,7 @@ impl Heap {
             seen_evicted_gen: Cell::new(0),
             sticky_dead_deferred: Cell::new(false),
             last_evict_frame: Cell::new(0),
+            target_evict_idle_since: Cell::new(0),
             sweep_countdown: Cell::new(0),
             sweep_threshold_bytes: Cell::new(0),
             set_commits: Cell::new(0),
@@ -1460,7 +1463,19 @@ impl Heap {
     ) -> StickyAction {
         if !self.sticky.get() || self.sticky_retired.get() == 0 {
             self.sticky_dead_deferred.set(false);
+            self.target_evict_idle_since.set(0);
             return StickyAction::None;
+        }
+        let frame = crate::metal::frame_epoch();
+        if crate::winmac_mem::target_evict_any() {
+            let since = self.target_evict_idle_since.get();
+            if since == 0 {
+                self.target_evict_idle_since.set(frame.max(1));
+            } else if crate::winmac_mem::should_evict_idle_targets(frame.saturating_sub(since)) {
+                crate::winmac_mem::count_target_eviction();
+                self.target_evict_idle_since.set(0);
+                return StickyAction::SweepAll;
+            }
         }
         let busy = async_encode::is_busy();
         let countdown = self.sweep_countdown.get();
@@ -1480,7 +1495,6 @@ impl Heap {
         }
         let evicted_epoch = crate::metal::evicted_gen();
         if self.sticky_dead_deferred.get() || self.seen_evicted_gen.get() != evicted_epoch {
-            let frame = crate::metal::frame_epoch();
             let same_frame = frame != 0 && self.last_evict_frame.get() == frame;
             if (busy || same_frame) && self.sticky_retired.get() <= STICKY_DEFER_CAP {
                 // Defer dead-sticky removal until async_encode is idle at the next frame boundary
@@ -1518,7 +1532,9 @@ impl Heap {
 
     fn publish_set(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
         let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
-        crate::metal::residency_timed("heap_commit", Some(set), || set.commit());
+        crate::metal::residency_timed("heap_commit", Some(set), || {
+            crate::winmac_mem::publish_residency_commit(set)
+        });
         self.set_commits.set(self.set_commits.get() + 1);
     }
 
@@ -3565,6 +3581,7 @@ impl Metal {
             seen_evicted_gen: Cell::new(crate::metal::evicted_gen()),
             sticky_dead_deferred: Cell::new(false),
             last_evict_frame: Cell::new(0),
+            target_evict_idle_since: Cell::new(0),
             sweep_countdown: Cell::new(STICKY_SWEEP_INTERVAL),
             sweep_threshold_bytes: Cell::new(0),
             set_commits: Cell::new(0),
@@ -16840,7 +16857,10 @@ fn compute_batch_gates() -> bool {
 fn concurrent_compute() -> bool {
     static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CONCURRENT_COMPUTE.get_or_init(|| {
-        std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
+        crate::winmac_mem::concurrent_compute_for(
+            std::env::var("BAREMETAL_METAL_SERIAL_COMPUTE").ok().as_deref(),
+            std::env::var("BAREMETAL_CONCURRENT_COMPUTE").ok().as_deref(),
+        )
     })
 }
 
@@ -23050,6 +23070,67 @@ mod unaligned_typed_view_tests {
             StickyAction::SweepAll,
             "global bytes above 70% trigger SweepAll even when single-heap set is below 70%"
         );
+    }
+
+    #[test]
+    fn winmac_mem_target_evict_any_sweeps_after_idle_frames_off_unchanged() {
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
+        let Some(set) = heap.set.as_ref() else { return };
+        if !heap.sticky.get() {
+            return;
+        }
+        let t1 = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap();
+        let mut attached = Vec::new();
+        m.write_texture(&heap, 0, &t1, 0.0);
+        m.use_heap_cb(&heap, &mut attached, |_| {});
+        m.clear_entry(&heap, 0);
+        m.use_heap_cb(&heap, &mut attached, |_| {});
+        assert!(heap.sticky_retired.get() > 0);
+        let threshold = m.recommended_working_set().saturating_mul(STICKY_SWEEP_PCT) / 100;
+        heap.sweep_threshold_bytes.set(0);
+        heap.sweep_countdown.set(100);
+
+        crate::winmac_mem::set_target_evict_any_for_test(Some(false));
+        heap.target_evict_idle_since.set(1);
+        for _ in 0..crate::winmac_mem::TARGET_IDLE_FRAMES + 2 {
+            crate::metal::note_frame_boundary();
+        }
+        assert_eq!(
+            heap.sticky_action_with_global_bytes(&m, set, || threshold),
+            StickyAction::None,
+            "flag off: idle sticky must not SweepAll below threshold"
+        );
+
+        crate::winmac_mem::set_target_evict_any_for_test(Some(true));
+        heap.target_evict_idle_since.set(1);
+        let before = crate::winmac_mem::target_evictions();
+        assert_eq!(
+            heap.sticky_action_with_global_bytes(&m, set, || threshold),
+            StickyAction::SweepAll,
+            "flag on: sticky idle >= 300 frames must SweepAll"
+        );
+        assert!(crate::winmac_mem::target_evictions() > before);
+        crate::winmac_mem::set_target_evict_any_for_test(None);
+    }
+
+    #[test]
+    fn winmac_mem_async_residency_publish_counts_when_on() {
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
+        let Some(set) = heap.set.as_ref() else { return };
+        crate::winmac_mem::set_async_residency_for_test(Some(false));
+        let before = crate::winmac_mem::async_submits();
+        heap.publish_set(set);
+        assert_eq!(crate::winmac_mem::async_submits(), before, "flag off: sync publish");
+
+        crate::winmac_mem::set_async_residency_for_test(Some(true));
+        heap.publish_set(set);
+        assert!(
+            crate::winmac_mem::async_submits() > before,
+            "flag on: async publish must bump async_submits"
+        );
+        crate::winmac_mem::set_async_residency_for_test(None);
     }
 
     #[test]

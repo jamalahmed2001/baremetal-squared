@@ -158,7 +158,7 @@ pub(super) fn parallel_max_workers(pass_count: usize, per: usize, explicit_per: 
         std::env::var("BAREMETAL_PARALLEL_OVERLAP_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .map_or(2, |n| n.clamp(2, 8))
+            .map_or(crate::winmac_mem::OVERLAP_WORKERS_MIN, crate::winmac_mem::clamp_overlap_workers)
     });
     let max_chunks = if per > 0 {
         overlap_cap.min(pass_count / 2).max(2)
