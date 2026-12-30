@@ -376,12 +376,6 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         // shortcut: this key has no options; integer targets are made on the native host only.
         integer_targets: 0,
         pixel_reads: None,
-        // Apple9 fast shader math stays OFF on this path: it is enabled for the native host's
-        // translations (`native::shaders::options`) and baked into the offline shader cache there.
-        f16_lean: false,
-        fast_minmax: false,
-        fast_legacy_mul: false,
-        shader_clean: 0,
         // Companion sampler-words table (`t3, space 2`) is enabled for #11 sampler-dword reads.
         sampler_words: true,
     };
