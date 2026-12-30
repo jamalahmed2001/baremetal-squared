@@ -14,6 +14,9 @@ use baremetal_backend::guest_descriptor::VIEW_TAG;
 // Also built for tests, which run where `host` cannot.
 pub(crate) mod paged;
 pub(crate) mod reclaim;
+/// `BAREMETAL_VIEW_INLINE` gate (owns path name kept for the swarm plan).
+#[path = "selective_isa.rs"]
+mod selective_isa;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -262,7 +265,8 @@ pub(crate) enum View {
 /// views, samplers) are kept for the run. Memory views and constant buffers
 /// at moving addresses grow it without bound (#53); `reclaim` frees them
 /// when no view heap names them, behind `BAREMETAL_VIEWS_RECLAIM`.
-/// Fitting CBVs are named whole in the record instead ([`try_record_view_inline`]); other kinds stay here.
+/// With `BAREMETAL_VIEW_INLINE`, fitting CBVs (and with `=all` placed SRV/UAV) are named whole in
+/// the record instead ([`try_record_view_inline`]); other kinds stay here.
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -289,15 +293,46 @@ const VIEW_INLINE_KIND_SHIFT: u32 = 30;
 const VIEW_INLINE_GENERATIONS: u32 = (1 << VIEW_INLINE_KIND_SHIFT) - 1;
 /// Constant buffer view named whole in its record (no `VIEWS` entry).
 const VIEW_INLINE_CONSTANT: u32 = 1;
+/// Placed SRV/UAV/typed-buffer named whole (`BAREMETAL_VIEW_INLINE=all` only).
+const VIEW_INLINE_PLACED: u32 = 2;
 /// Bits of a constant view's address in the 62-bit payload.
 const VIEW_INLINE_CONSTANT_ADDRESS_BITS: u32 = 47;
+/// Bits of a placed view's address (title memory below 1 TiB); the rest number its shape.
+const VIEW_INLINE_PLACED_ADDRESS_BITS: u32 = 40;
+const VIEW_INLINE_SHAPES: usize = 1 << (62 - VIEW_INLINE_PLACED_ADDRESS_BITS);
 
-/// Constants recorded whole in their slot (`try_record_view_inline`).
+/// Views recorded whole in their slot (`try_record_view_inline`).
 static VIEW_INLINE_RECORDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Resolves that still took the `VIEWS` lock (non-inline kinds, or inline miss).
+/// Resolves that still took the `VIEWS` lock (only counted when the switch is on).
 static VIEW_LOCKED_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Resolves satisfied from an inline constant record without needing table contents.
+/// Resolves satisfied from an inline record without needing table contents.
 static VIEW_INLINE_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A placed view without its address: unordered?, resource words, view words minus address.
+type ViewInlineShape = (bool, [u32; 14], [u32; 14]);
+
+const VIEW_INLINE_SHAPE_SLAB_SHIFT: usize = 10;
+const VIEW_INLINE_SHAPE_SLAB_SIZE: usize = 1 << VIEW_INLINE_SHAPE_SLAB_SHIFT;
+const VIEW_INLINE_SHAPE_SLAB_MASK: usize = VIEW_INLINE_SHAPE_SLAB_SIZE - 1;
+const VIEW_INLINE_SHAPE_SLAB_COUNT: usize = VIEW_INLINE_SHAPES >> VIEW_INLINE_SHAPE_SLAB_SHIFT;
+const VIEW_INLINE_SHAPE_SHARD_COUNT: usize = 64;
+
+static VIEW_INLINE_SHAPE_SLABS: [std::sync::OnceLock<Box<[std::sync::OnceLock<ViewInlineShape>]>>;
+    VIEW_INLINE_SHAPE_SLAB_COUNT] = [const { std::sync::OnceLock::new() }; VIEW_INLINE_SHAPE_SLAB_COUNT];
+static VIEW_INLINE_SHAPE_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[repr(align(64))]
+struct ViewInlineShapeShard(std::sync::RwLock<baremetal_core::fast_hash::FxHashMap<ViewInlineShape, u32>>);
+
+static VIEW_INLINE_SHAPE_SHARDS: std::sync::LazyLock<Box<[ViewInlineShapeShard]>> =
+    std::sync::LazyLock::new(|| {
+        (0..VIEW_INLINE_SHAPE_SHARD_COUNT)
+            .map(|_| {
+                ViewInlineShapeShard(std::sync::RwLock::new(baremetal_core::fast_hash::FxHashMap::default()))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
 
 #[inline]
 pub(crate) fn view_inline_recorded() -> u64 {
@@ -312,6 +347,29 @@ pub(crate) fn view_locked_resolves() -> u64 {
 #[inline]
 pub(crate) fn view_inline_resolves() -> u64 {
     VIEW_INLINE_RESOLVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static VIEW_INLINE_FORCED: std::cell::Cell<Option<selective_isa::ViewInline>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn view_inline_forced() -> Option<selective_isa::ViewInline> {
+    VIEW_INLINE_FORCED.with(std::cell::Cell::get)
+}
+
+/// Forces [`selective_isa::view_inline`] on this thread until the guard drops (unit tests).
+#[cfg(test)]
+fn force_view_inline(mode: selective_isa::ViewInline) -> impl Drop {
+    struct Restore(Option<selective_isa::ViewInline>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VIEW_INLINE_FORCED.with(|f| f.set(self.0));
+        }
+    }
+    Restore(VIEW_INLINE_FORCED.with(|f| f.replace(Some(mode))))
 }
 
 #[inline]
@@ -355,13 +413,146 @@ fn view_inline_constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << VIEW_INLINE_CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// The view a record names whole without the table, if it is an inline constant.
+/// Canonical placed shape + address (padding / unread union tails cleared so stack garbage is one shape).
+fn view_inline_shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (ViewInlineShape, u64) {
+    let mut rest = [0u32; 14];
+    rest[..10].copy_from_slice(&desc[..10]);
+    rest[10..].copy_from_slice(&desc[12..]);
+    let mut resource = *resource;
+    if resource[0] == 1 {
+        let (w_lo, w_hi) = (resource[4], resource[5]);
+        resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = w_lo;
+        resource[5] = w_hi;
+    } else {
+        (resource[1], resource[13]) = (0, 0);
+    }
+    rest[10..14].fill(0);
+    if !unordered {
+        rest[3] = 0;
+        match rest[1] {
+            1 | 3 | 10 => rest[9] = 0,
+            2 | 8 | 9 => rest[7..10].fill(0),
+            4 => rest[8..10].fill(0),
+            5 => {}
+            6 => rest[4..10].fill(0),
+            7 | 11 => rest[6..10].fill(0),
+            _ => {}
+        }
+    } else {
+        match rest[1] {
+            1 => rest[9] = 0,
+            2 => rest[3..10].fill(0),
+            3 | 8 => rest[5..10].fill(0),
+            4 | 7 => rest[4..10].fill(0),
+            5 => rest[6..10].fill(0),
+            6 => rest[2..10].fill(0),
+            _ => {}
+        }
+    }
+    ((unordered, resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
+}
+
+#[inline]
+fn view_inline_shape_shard(shape: &ViewInlineShape) -> &'static ViewInlineShapeShard {
+    use std::hash::{Hash, Hasher};
+    let mut h = baremetal_core::fast_hash::FxHasher::default();
+    shape.hash(&mut h);
+    let x = h.finish();
+    &VIEW_INLINE_SHAPE_SHARDS[((x ^ (x >> 32)) as usize) & (VIEW_INLINE_SHAPE_SHARD_COUNT - 1)]
+}
+
+#[inline]
+fn view_inline_shape_get(id: usize) -> Option<&'static ViewInlineShape> {
+    if id >= VIEW_INLINE_SHAPES {
+        return None;
+    }
+    VIEW_INLINE_SHAPE_SLABS[id >> VIEW_INLINE_SHAPE_SLAB_SHIFT]
+        .get()?
+        .get(id & VIEW_INLINE_SHAPE_SLAB_MASK)?
+        .get()
+}
+
+fn view_inline_claim_shape_id() -> Option<u32> {
+    use std::sync::atomic::Ordering;
+    let mut cur = VIEW_INLINE_SHAPE_NEXT.load(Ordering::Relaxed);
+    loop {
+        if cur as usize >= VIEW_INLINE_SHAPES {
+            return None;
+        }
+        match VIEW_INLINE_SHAPE_NEXT.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(cur),
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn view_inline_shape_number(shape: ViewInlineShape) -> Option<u32> {
+    let shard = view_inline_shape_shard(&shape);
+    if let Some(&at) = shard.0.read().unwrap_or_else(|e| e.into_inner()).get(&shape) {
+        return Some(at);
+    }
+    let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&at) = map.get(&shape) {
+        return Some(at);
+    }
+    let at = view_inline_claim_shape_id()?;
+    let id = at as usize;
+    let slab = VIEW_INLINE_SHAPE_SLABS[id >> VIEW_INLINE_SHAPE_SLAB_SHIFT].get_or_init(|| {
+        (0..VIEW_INLINE_SHAPE_SLAB_SIZE)
+            .map(|_| std::sync::OnceLock::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let _ = slab[id & VIEW_INLINE_SHAPE_SLAB_MASK].set(shape);
+    map.insert(shape, at);
+    Some(at)
+}
+
+/// Record words naming `view` whole when the mode allows its kind and it fits; else `None` (table).
+fn view_inline_words(view: &View, placed: bool) -> Option<[u32; 2]> {
+    match view {
+        View::Constant(address, size) => view_inline_constant_words(*address, *size),
+        View::Placed(unordered, resource, desc) if placed => {
+            let (shape, address) = view_inline_shape_of(*unordered, resource, desc);
+            if address >> VIEW_INLINE_PLACED_ADDRESS_BITS != 0 {
+                return None;
+            }
+            let shape = view_inline_shape_number(shape)?;
+            Some(view_inline_kind_words(
+                VIEW_INLINE_PLACED,
+                u64::from(shape) << VIEW_INLINE_PLACED_ADDRESS_BITS | address,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn view_inline_placed_of(i: u32, generation: u32) -> Option<View> {
+    let payload = view_inline_payload(i, generation);
+    let address = payload & ((1 << VIEW_INLINE_PLACED_ADDRESS_BITS) - 1);
+    let &(unordered, resource, rest) =
+        view_inline_shape_get((payload >> VIEW_INLINE_PLACED_ADDRESS_BITS) as usize)?;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
+}
+
+/// The view a record names whole without the table, if it is an inline kind with a known shape.
 #[inline]
 pub(crate) fn view_inline_of_record(record: [u8; 12]) -> Option<View> {
     let [tag, i, generation] = std::array::from_fn(|n| {
         u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
     });
-    if tag != VIEW_TAG || view_inline_kind(generation) != VIEW_INLINE_CONSTANT {
+    if tag != VIEW_TAG {
         return None;
     }
     // Direct-guest sentinels use index u32::MAX / MAX-1; never collide with a packed address.
@@ -369,7 +560,11 @@ pub(crate) fn view_inline_of_record(record: [u8; 12]) -> Option<View> {
     if i == DIRECT_GUEST_INDEX || i == DIRECT_GUEST_UAV_INDEX {
         return None;
     }
-    let view = view_inline_constant_of(i, generation);
+    let view = match view_inline_kind(generation) {
+        VIEW_INLINE_CONSTANT => view_inline_constant_of(i, generation),
+        VIEW_INLINE_PLACED => view_inline_placed_of(i, generation)?,
+        _ => return None,
+    };
     VIEW_INLINE_RESOLVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(view)
 }
@@ -385,15 +580,17 @@ fn next_table_generation(generation: u32) -> u32 {
     }
 }
 
-/// Names a fitting [`View::Constant`] whole in its record: no `VIEWS` lock. Other kinds return
-/// false so the caller keeps the locked table path.
+/// Names a fitting view whole in its record when `BAREMETAL_VIEW_INLINE` allows: no `VIEWS` lock.
+/// Fail closed to the locked table path when the kind does not fit or the switch is off.
 fn try_record_view_inline(handle: u64, view: &View, guest: bool) -> bool {
     #[cfg(not(target_os = "macos"))]
     let _ = guest;
-    let View::Constant(address, size) = *view else {
+    let mode = selective_isa::view_inline();
+    if matches!(mode, selective_isa::ViewInline::Off) {
         return false;
-    };
-    let Some([i, generation]) = view_inline_constant_words(address, size) else {
+    }
+    let placed = matches!(mode, selective_isa::ViewInline::All);
+    let Some([i, generation]) = view_inline_words(view, placed) else {
         return false;
     };
     let words = [VIEW_TAG, i, generation];
@@ -878,7 +1075,10 @@ impl Views {
         if tag != VIEW_TAG {
             return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
         }
-        VIEW_LOCKED_RESOLVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Counters only when the switch is on (zero-cost off: no fetch_add).
+        if selective_isa::view_inline_counts() {
+            VIEW_LOCKED_RESOLVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let (view, current) = self.list.get(i as usize).ok_or(RecordError::Stale)?;
         if *current != generation {
             self.reclaim.stale(i, generation, *current);
@@ -1068,7 +1268,7 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
 }
 
 /// [`record_with_guest`] without the kit hook: interns `view` and writes the slot's record (and,
-/// with `guest`, its console V#). Fitting constants are named whole first ([`try_record_view_inline`]).
+/// with `guest`, its console V#). With `BAREMETAL_VIEW_INLINE`, fitting views are named whole first.
 fn record_in_views(handle: u64, view: View, guest: bool) {
     #[cfg(not(target_os = "macos"))]
     let _ = guest;
@@ -2359,6 +2559,7 @@ pub(crate) mod tests {
     /// resolved value matches the inputs, and `VIEW_INLINE_RECORDED` / `VIEW_INLINE_RESOLVES` move.
     #[test]
     fn view_inline_constant_resolves_without_table_lock() {
+        let _mode = force_view_inline(selective_isa::ViewInline::Cbv);
         let mut slot = [0u8; 32];
         let handle = slot.as_mut_ptr() as u64;
         let want = View::Constant(0x1_0000_1000, 256);
@@ -2389,6 +2590,7 @@ pub(crate) mod tests {
     /// Shader views still intern in `VIEWS` and resolve under the table lock (fail-closed).
     #[test]
     fn view_inline_shader_still_resolves_under_lock() {
+        let _mode = force_view_inline(selective_isa::ViewInline::All);
         let mut slot = [0u8; 32];
         let handle = slot.as_mut_ptr() as u64;
         let want = View::Shader(0xABCD_0001, None);
@@ -2412,6 +2614,7 @@ pub(crate) mod tests {
     /// Inline constant decode matches what a table-backed Constant of the same address/size is.
     #[test]
     fn view_inline_constant_matches_locked_path_value() {
+        let _mode = force_view_inline(selective_isa::ViewInline::Cbv);
         let address = 0x2_6000_0040u64;
         let size = 512u32;
         let [i, generation] = view_inline_constant_words(address, size).expect("fits");
@@ -2426,5 +2629,118 @@ pub(crate) mod tests {
         record(handle, oversized.clone());
         assert!(with_views(|list, _| list.len()) > views_before, "unpacked CBV stays a table entry");
         assert_eq!(view(handle), Some(oversized));
+    }
+
+    /// Default off: a fitting CBV stays a table entry (the CBV path is inert unless gated on).
+    #[test]
+    fn viewinline_off_keeps_fitting_cbv_on_locked_path() {
+        let _mode = force_view_inline(selective_isa::ViewInline::Off);
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let want = View::Constant(0x1_0000_2000, 256);
+        let views_before = with_views(|list, _| list.len());
+        let recorded_before = view_inline_recorded();
+        record(handle, want.clone());
+        assert_eq!(view_inline_recorded(), recorded_before, "off must not inline");
+        assert!(with_views(|list, _| list.len()) > views_before);
+        assert_eq!(view(handle), Some(want));
+    }
+
+    /// `=all`: a fitting placed buffer SRV shares one shape across addresses and resolves without `VIEWS`.
+    #[test]
+    fn viewinline_all_placed_srv_resolves_without_table_lock() {
+        let _mode = force_view_inline(selective_isa::ViewInline::All);
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = 0x1000;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[6], desc[7]) = (0x27, 1, 0x11, 1);
+        (desc[10], desc[11]) = (0x4940_0000, 0xd);
+        let want = View::Placed(false, resource, desc);
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let views_before = with_views(|list, _| list.len());
+        let recorded_before = view_inline_recorded();
+        let resolves_before = view_inline_resolves();
+        VIEW_LOCKS.set(0);
+
+        record(handle, want.clone());
+        assert_eq!(view_inline_recorded(), recorded_before + 1);
+        assert_eq!(with_views(|list, _| list.len()), views_before, "inline placed adds no table entry");
+
+        VIEW_LOCKS.set(0);
+        let locked_before = view_locked_resolves();
+        assert_eq!(view(handle), Some(want.clone()));
+        assert_eq!(VIEW_LOCKS.get(), 0, "view() of inline placed must not lock VIEWS");
+        assert_eq!(view_locked_resolves(), locked_before);
+        assert!(view_inline_resolves() > resolves_before);
+
+        let [i, generation] = view_inline_words(&want, true).expect("fits");
+        assert_eq!(view_inline_kind(generation), VIEW_INLINE_PLACED);
+        assert_eq!(view_inline_placed_of(i, generation), Some(want));
+    }
+
+    /// `=cbv` must not inline placed views (fail closed to the locked path).
+    #[test]
+    fn viewinline_cbv_leaves_placed_on_locked_path() {
+        let _mode = force_view_inline(selective_isa::ViewInline::Cbv);
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = 0x2000;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1]) = (0x27, 1);
+        (desc[10], desc[11]) = (0x4950_0000, 0xd);
+        let want = View::Placed(false, resource, desc);
+        assert!(view_inline_words(&want, false).is_none(), "cbv mode: placed words denied");
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let views_before = with_views(|list, _| list.len());
+        let recorded_before = view_inline_recorded();
+        record(handle, want.clone());
+        assert_eq!(view_inline_recorded(), recorded_before);
+        assert!(with_views(|list, _| list.len()) > views_before);
+        assert_eq!(view(handle), Some(want));
+    }
+
+    /// Placed UAV past 1 TiB cannot pack: stays a table entry under `=all`.
+    #[test]
+    fn viewinline_all_rejects_placed_past_address_bits() {
+        let _mode = force_view_inline(selective_isa::ViewInline::All);
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1]) = (28, 1);
+        (desc[10], desc[11]) = (0, 0x100); // 1 TiB
+        let want = View::Placed(true, resource, desc);
+        assert!(view_inline_words(&want, true).is_none());
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let views_before = with_views(|list, _| list.len());
+        record(handle, want.clone());
+        assert!(with_views(|list, _| list.len()) > views_before);
+        assert_eq!(view(handle), Some(want));
+    }
+
+    /// Two placed SRVs that differ only in unread padding share one shape under `=all`.
+    #[test]
+    fn viewinline_all_placed_padding_shares_shape() {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = 0x3000;
+        let mut clean = [0u32; 16];
+        (clean[0], clean[1], clean[6], clean[7]) = (0x27, 1, 0x11, 1);
+        (clean[10], clean[11]) = (0x4960_0000, 0xd);
+        let mut dirty = clean;
+        (dirty[3], dirty[9], dirty[12], dirty[15]) = (0x3b80_0000, 0x3d5c_9fff, 0x16, 0xdead_beef);
+        let a = view_inline_words(&View::Placed(false, resource, clean), true).expect("fits");
+        let b = view_inline_words(&View::Placed(false, resource, dirty), true).expect("fits");
+        let shape = |words: [u32; 2]| {
+            view_inline_payload(words[0], words[1]) >> VIEW_INLINE_PLACED_ADDRESS_BITS
+        };
+        assert_eq!(shape(a), shape(b), "padding must not mint a second shape");
+        assert_eq!(
+            view_inline_placed_of(a[0], a[1]),
+            Some(View::Placed(false, resource, clean))
+        );
     }
 }
