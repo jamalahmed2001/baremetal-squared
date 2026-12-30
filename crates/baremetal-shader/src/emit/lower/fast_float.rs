@@ -116,6 +116,20 @@ impl Lower<'_> {
         }
         None
     }
+
+    /// Median via DXIL FMin/FMax only (`Options::fast_minmax`).
+    pub(super) fn med3_fast_minmax(&mut self, a: V, b: V, third: V) -> V {
+        let c = self.cur;
+        let lo = self.binary(36, a, b);
+        let hi = self.binary(35, a, b);
+        let t = self.binary(36, hi, third);
+        let median = self.binary(35, lo, t);
+        let least = self.binary(36, lo, third);
+        let ab = self.s.m.cmp(c, pred::UNO, a, b);
+        let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
+        let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
+        self.s.m.select(c, nan, least, median)
+    }
 }
 
 #[test]
